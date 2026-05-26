@@ -1014,6 +1014,8 @@ let _aiAnalysisRunning = false;
 async function showAIAnalysis() {
   if (_aiAnalysisRunning) return;
   _aiAnalysisRunning = true;
+  const aiBtn = document.getElementById('aiAnalysisBtn');
+  if (aiBtn) { aiBtn.disabled = true; aiBtn.textContent = '分析中...'; }
   const modal = document.getElementById('aiAnalysisModal');
   const content = document.getElementById('aiAnalysisContent');
 
@@ -1067,6 +1069,7 @@ async function showAIAnalysis() {
     `;
   } finally {
     _aiAnalysisRunning = false;
+    if (aiBtn) { aiBtn.disabled = false; aiBtn.textContent = 'AI 分析'; }
   }
 }
 

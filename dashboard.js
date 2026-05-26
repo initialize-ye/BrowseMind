@@ -31,6 +31,7 @@ async function cachedCheckConnection() {
 let trendChart = null;
 let hourlyChart = null;
 let _chartsRendering = false;
+let _refreshRunning = false;
 let activeSidebarTab = 'dashboard';
 let isSidebarCollapsed = false;
 let attentionChart = null;
@@ -600,6 +601,10 @@ function showDomainDetail(domain) {
   recordsDiv.innerHTML = records.slice(-20).reverse().map(r => `<div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--line);font-size:12px;"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0;">${escapeHtml(r.title || r.url || '')}</span><span style="color:var(--muted);white-space:nowrap;margin-left:8px;">${formatDuration(r.duration || 0)}</span></div>`).join('');
 
   modal.style.display = 'flex';
+  // Escape 关闭 + 点击关闭时清理监听器
+  const onKey = (e) => { if (e.key === 'Escape') { modal.style.display = 'none'; document.removeEventListener('keydown', onKey); } };
+  document.addEventListener('keydown', onKey);
+  modal._escHandler = onKey;
 }
 
 function renderDomainTrendChart(history) {
@@ -1578,8 +1583,9 @@ async function loadAdvancedInsights() {
   // 显示加载状态
   const blackholeEl = document.getElementById('blackholeStats');
   const attentionEl = document.getElementById('attentionStats');
-  if (blackholeEl) blackholeEl.innerHTML = '<div class="empty-line">正在加载高级洞察...</div>';
-  if (attentionEl) attentionEl.innerHTML = '<div class="empty-line">正在加载高级洞察...</div>';
+  const loadingHtml = '<div class="empty-line" style="text-align:center;padding:20px;"><div class="spinner"></div><div style="color:var(--muted);font-size:13px;">正在加载高级洞察...</div></div>';
+  if (blackholeEl) blackholeEl.innerHTML = loadingHtml;
+  if (attentionEl) attentionEl.innerHTML = loadingHtml;
 
   if (await cachedCheckConnection()) {
     await dataSync.initUserId();
@@ -2106,6 +2112,11 @@ async function loadAnalytics() {
 }
 
 async function refreshDashboard() {
+  if (_refreshRunning) return;
+  _refreshRunning = true;
+  const button = document.getElementById('refreshBtnActions');
+  setButtonBusy(button, true, '刷新中...');
+  try {
   const preferences = await loadPreferences();
   await initDataSync();
   const { userId, lastSyncTime } = await chrome.storage.local.get(['userId', 'lastSyncTime']);
@@ -2146,6 +2157,10 @@ async function refreshDashboard() {
     renderOverrideRules();
   }
   log(`刷新完成：${analytics.count} 条记录，用户 ${userId ? userId.slice(0, 10) + '…' : '未生成'}`);
+  } finally {
+    _refreshRunning = false;
+    setButtonBusy(button, false);
+  }
 }
 async function syncNow() {
   const button = document.getElementById('syncBtn');
@@ -2717,8 +2732,8 @@ document.getElementById('domainList')?.addEventListener('click', (e) => {
   const el = e.target.closest('[data-detail-domain]');
   if (el) showDomainDetail(el.dataset.detailDomain);
 });
-document.getElementById('closeDomainDetail')?.addEventListener('click', () => { document.getElementById('domainDetailModal').style.display = 'none'; });
-document.getElementById('domainDetailModal')?.addEventListener('click', (e) => { if (e.target === e.currentTarget) e.currentTarget.style.display = 'none'; });
+document.getElementById('closeDomainDetail')?.addEventListener('click', () => { const m = document.getElementById('domainDetailModal'); m.style.display = 'none'; if (m._escHandler) { document.removeEventListener('keydown', m._escHandler); m._escHandler = null; } });
+document.getElementById('domainDetailModal')?.addEventListener('click', (e) => { if (e.target === e.currentTarget) { e.currentTarget.style.display = 'none'; if (e.currentTarget._escHandler) { document.removeEventListener('keydown', e.currentTarget._escHandler); e.currentTarget._escHandler = null; } } });
 document.querySelectorAll('[data-pref]').forEach(el => {
   const evt = el.type === 'checkbox' ? 'change' : (el.tagName === 'SELECT' ? 'change' : 'input');
   el.addEventListener(evt, autoSaveSettings);
