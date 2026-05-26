@@ -2113,6 +2113,30 @@ async function loadAnalytics() {
   return { count: classifiedData.length, topCategoryText };
 }
 
+// 存储用量指示器
+async function renderStorageUsage() {
+  const fillEl = document.getElementById('storageUsageFill');
+  const textEl = document.getElementById('storageUsageText');
+  if (!fillEl || !textEl) return;
+  try {
+    const data = await chrome.storage.local.get(null);
+    const json = JSON.stringify(data);
+    const bytes = new Blob([json]).size;
+    const quota = 10 * 1024 * 1024; // 10MB
+    const pct = Math.min(100, (bytes / quota) * 100);
+    const mb = (bytes / 1024 / 1024).toFixed(2);
+    fillEl.style.width = pct.toFixed(1) + '%';
+    if (pct > 80) { fillEl.style.background = 'var(--red)'; }
+    else if (pct > 50) { fillEl.style.background = 'var(--yellow)'; }
+    else { fillEl.style.background = 'var(--green)'; }
+    // 记录数量
+    const recordCount = Array.isArray(data.browsingData) ? data.browsingData.length : 0;
+    textEl.textContent = `${mb} MB / 10 MB（${pct.toFixed(1)}%）· ${recordCount} 条浏览记录`;
+  } catch {
+    textEl.textContent = '无法计算存储用量';
+  }
+}
+
 async function refreshDashboard() {
   if (_refreshRunning) return;
   _refreshRunning = true;
@@ -2149,7 +2173,7 @@ async function refreshDashboard() {
   document.getElementById('trendChartTitle').textContent = `${days} 天趋势`;
 
   // 并行加载独立模块
-  const tasks = [loadRules()];
+  const tasks = [loadRules(), renderStorageUsage()];
   if (activeSidebarTab === 'insights') {
     tasks.push(loadAdvancedInsights(), loadReports(), loadLatestAIAnalysis(), loadFocusStats(), loadLeaderboard(), renderProductivityPanel());
   }
@@ -2571,6 +2595,32 @@ async function generateShareCard() {
 
 async function exportJson() { const { browsingData = [] } = await chrome.storage.local.get('browsingData'); const blob = new Blob([JSON.stringify(browsingData, null, 2)], { type: 'application/json' }); const url = URL.createObjectURL(blob); const a = document.createElement('a'); a.href = url; a.download = `browsemind-local-${todayString()}.json`; a.click(); URL.revokeObjectURL(url); setNote('本地 JSON 已导出', 'success'); log(`已导出 ${browsingData.length} 条本地记录`); }
 
+async function exportCsv() {
+  const { browsingData = [] } = await chrome.storage.local.get('browsingData');
+  if (!browsingData.length) { setNote('没有可导出的数据', 'warning'); return; }
+  const days = Number(document.getElementById('exportDaysSelect').value || 0);
+  let data = browsingData;
+  if (days > 0) {
+    const cutoff = new Date();
+    cutoff.setDate(cutoff.getDate() - days);
+    const cutoffStr = `${cutoff.getFullYear()}-${String(cutoff.getMonth() + 1).padStart(2, '0')}-${String(cutoff.getDate()).padStart(2, '0')}`;
+    data = browsingData.filter(r => r.date >= cutoffStr);
+  }
+  const header = '日期,域名,分类,标题,访问时长(秒),URL';
+  const escCsv = (s) => `"${(s || '').replace(/"/g, '""')}"`;
+  const rows = data.map(r => [r.date || '', r.domain || '', r.category || '', escCsv(r.title || ''), r.duration || 0, escCsv(r.url || '')].join(','));
+  const bom = '﻿'; // UTF-8 BOM for Excel 中文兼容
+  const blob = new Blob([bom + header + '\n' + rows.join('\n')], { type: 'text/csv;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `browsemind-${todayString()}.csv`;
+  a.click();
+  URL.revokeObjectURL(url);
+  setNote(`CSV 已导出（${data.length} 条记录）`, 'success');
+  log(`已导出 CSV：${data.length} 条记录`);
+}
+
 async function exportCloudData() {
   const button = document.getElementById('exportCloudBtn');
   setButtonBusy(button, true, '导出中...');
@@ -2727,7 +2777,7 @@ document.getElementById('timelineViewTabs')?.addEventListener('click', (e) => {
   document.querySelectorAll('#timelineViewTabs .chart-tab').forEach(t => t.classList.toggle('active', t.dataset.timelineView === _timelineView));
   _applyTimelineFilter();
 });
-document.getElementById('syncBtn').addEventListener('click', syncNow); document.getElementById('aiBtn').addEventListener('click', runAIAnalysis); document.getElementById('createRuleBtn').addEventListener('click', () => openRuleEditor()); document.getElementById('refreshRulesBtn').addEventListener('click', loadRules); document.getElementById('resetApiBtn').addEventListener('click', resetApiBaseUrl); document.getElementById('testApiBtn').addEventListener('click', testApiConnection); document.getElementById('exportJsonBtn').addEventListener('click', exportJson); document.getElementById('exportCloudBtn').addEventListener('click', exportCloudData); document.getElementById('shareCardBtn').addEventListener('click', generateShareCard); document.getElementById('clearLocalBtn').addEventListener('click', clearLocalData); initImport(); document.getElementById('compareBtn').addEventListener('click', runComparison); document.getElementById('focusStartBtn').addEventListener('click', showFocusDurationPicker); document.getElementById('sidebarToggleBtn').addEventListener('click', toggleSidebar); document.getElementById('reportTypeFilter').addEventListener('change', () => loadReports()); document.getElementById('leaderboardJoinBtn').addEventListener('click', joinLeaderboard); document.getElementById('leaderboardRefreshBtn').addEventListener('click', loadLeaderboard); document.getElementById('leaderboardSort').addEventListener('change', loadLeaderboard);
+document.getElementById('syncBtn').addEventListener('click', syncNow); document.getElementById('aiBtn').addEventListener('click', runAIAnalysis); document.getElementById('createRuleBtn').addEventListener('click', () => openRuleEditor()); document.getElementById('refreshRulesBtn').addEventListener('click', loadRules); document.getElementById('resetApiBtn').addEventListener('click', resetApiBaseUrl); document.getElementById('testApiBtn').addEventListener('click', testApiConnection); document.getElementById('exportJsonBtn').addEventListener('click', exportJson); document.getElementById('exportCsvBtn').addEventListener('click', exportCsv); document.getElementById('exportCloudBtn').addEventListener('click', exportCloudData); document.getElementById('shareCardBtn').addEventListener('click', generateShareCard); document.getElementById('clearLocalBtn').addEventListener('click', clearLocalData); initImport(); document.getElementById('compareBtn').addEventListener('click', runComparison); document.getElementById('focusStartBtn').addEventListener('click', showFocusDurationPicker); document.getElementById('sidebarToggleBtn').addEventListener('click', toggleSidebar); document.getElementById('reportTypeFilter').addEventListener('change', () => loadReports()); document.getElementById('leaderboardJoinBtn').addEventListener('click', joinLeaderboard); document.getElementById('leaderboardRefreshBtn').addEventListener('click', loadLeaderboard); document.getElementById('leaderboardSort').addEventListener('change', loadLeaderboard);
 document.getElementById('themeToggleBtn').addEventListener('click', cycleTheme);
 // 站点详情：事件委托
 document.getElementById('domainList')?.addEventListener('click', (e) => {
