@@ -59,6 +59,7 @@ function invalidateChartPalette() {
 function getChartPaletteWithAlpha(alpha) {
   const pal = getChartPalette();
   return pal.map(hex => {
+    if (!/^#[0-9a-f]{6}$/i.test(hex)) return hex; // 非标准 hex 直接返回
     const r = parseInt(hex.slice(1, 3), 16);
     const g = parseInt(hex.slice(3, 5), 16);
     const b = parseInt(hex.slice(5, 7), 16);
@@ -76,10 +77,6 @@ function applyAccentColor(hex) {
     root.style.removeProperty('--accent-glow');
     return;
   }
-  // hex → HSL components for oklch-like usage via hsl()
-  const r = parseInt(hex.slice(1, 3), 16) / 255;
-  const g = parseInt(hex.slice(3, 5), 16) / 255;
-  const b = parseInt(hex.slice(5, 7), 16) / 255;
   root.style.setProperty('--accent', hex);
   root.style.setProperty('--accent-soft', `color-mix(in srgb, ${hex} 15%, var(--bg))`);
   root.style.setProperty('--accent-glow', `color-mix(in srgb, ${hex} 20%, transparent)`);
@@ -103,8 +100,8 @@ function getCategoryColors() {
   return {
     learning: p[0] || '#6366f1',
     coding: p[1] || '#34d399',
-    entertainment: p[2] || '#fbbf24',
-    social: p[3] || '#f87171',
+    social: p[2] || '#f87171',
+    entertainment: p[3] || '#fbbf24',
     tools: p[4] || '#a1a1aa',
     other: p[5] || '#818cf8'
   };

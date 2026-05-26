@@ -120,9 +120,15 @@
   document.getElementById('blockedDomain').textContent = domain;
 
   // 从 storage 获取规则信息
-  chrome.storage.local.get('rules', ({ rules: rulesJson }) => {
+  let _cooldownInterval = null;
+  chrome.storage.local.get('rules', (result) => {
+    if (chrome.runtime.lastError) {
+      document.getElementById('ruleDesc').textContent = '无法读取规则数据';
+      document.getElementById('continueBtn').classList.add('active');
+      return;
+    }
     try {
-      const rules = JSON.parse(rulesJson || '[]');
+      const rules = JSON.parse(result.rules || '[]');
       const rule = rules.find(r => r.id === ruleId);
       if (rule) {
         document.getElementById('ruleName').textContent = rule.name || '页面已阻断';
@@ -133,27 +139,29 @@
         else if (cond.type === 'continuous_duration') desc = `连续浏览超过 ${Math.round(cond.value / 60)} 分钟`;
         document.getElementById('ruleDesc').textContent = desc || '此站点已被 BrowseMind 规则阻断';
 
-        // cooldown 类型：显示倒计时
+        // cooldown 类型：显示倒计时（基于 Date.now() 防止 tab 节流导致的漂移）
         if (rule.action?.type === 'cooldown' && rule.action?.cooldownMinutes) {
           const section = document.getElementById('cooldownSection');
           section.style.display = 'block';
           const btn = document.getElementById('continueBtn');
-          let remaining = rule.action.cooldownMinutes * 60;
+          const totalSeconds = rule.action.cooldownMinutes * 60;
+          const endTime = Date.now() + totalSeconds * 1000;
           const timerEl = document.getElementById('cooldownTimer');
-          const interval = setInterval(() => {
-            remaining--;
+
+          function updateTimer() {
+            const remaining = Math.max(0, Math.ceil((endTime - Date.now()) / 1000));
+            const m = Math.floor(remaining / 60);
+            const s = remaining % 60;
+            timerEl.textContent = `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
             if (remaining <= 0) {
-              clearInterval(interval);
-              timerEl.textContent = '00:00';
+              clearInterval(_cooldownInterval);
+              _cooldownInterval = null;
               btn.classList.add('active');
               btn.textContent = '继续访问';
-            } else {
-              const m = Math.floor(remaining / 60);
-              const s = remaining % 60;
-              timerEl.textContent = `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
             }
-          }, 1000);
-          timerEl.textContent = `${String(Math.floor(remaining / 60)).padStart(2, '0')}:${String(remaining % 60).padStart(2, '0')}`;
+          }
+          updateTimer();
+          _cooldownInterval = setInterval(updateTimer, 1000);
         } else {
           // block 类型：直接可继续
           document.getElementById('continueBtn').classList.add('active');
@@ -168,6 +176,9 @@
     }
   });
 
+  // 页面卸载时清理定时器
+  window.addEventListener('beforeunload', () => { if (_cooldownInterval) clearInterval(_cooldownInterval); });
+
   // 自动聚焦返回按钮
   document.getElementById('backBtn').focus();
 
@@ -175,8 +186,8 @@
     // 优先使用 history.back()，如果无历史记录则尝试跳转到域名根路径
     if (window.history.length > 1) {
       history.back();
-    } else if (domain) {
-      location.href = `https://${domain}`;
+    } else if (domain && /^[a-z0-9.-]+\.[a-z]{2,}$/i.test(domain.split('/')[0])) {
+      location.href = `https://${domain.split('/')[0]}`;
     }
   }
 
