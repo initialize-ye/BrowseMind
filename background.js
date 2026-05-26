@@ -153,7 +153,7 @@ async function migrateOrCreateRules() {
       },
       {
         id: _ruleId(), type: 'goal', name: '每日学习目标', enabled: true,
-        condition: { type: 'category_duration', category: 'learning', operator: 'lte', value: 3600 },
+        condition: { type: 'category_duration', category: 'learning', operator: 'gte', value: 3600 },
         action: { type: 'notify' }, priority: 0, dailyProgress: 0, lastTriggered: 0, createdAt: new Date().toISOString()
       }
     );
@@ -513,7 +513,7 @@ chrome.alarms.create('cleanOldData', { periodInMinutes: 60 });
 // 恢复专注会话状态（service worker 重启后）
 chrome.storage.local.get('_activeFocusSession').then(({ _activeFocusSession: s }) => {
   if (s && s.active && s.endTime > Date.now()) {
-    _focusSession = { ...s, domains: new Set() };
+    _focusSession = { ...s, domains: new Set(s.domains || []) };
     chrome.action.setBadgeText({ text: 'F' });
     chrome.action.setBadgeBackgroundColor({ color: '#6366f1' });
     log('已恢复专注会话状态');
@@ -521,6 +521,14 @@ chrome.storage.local.get('_activeFocusSession').then(({ _activeFocusSession: s }
 });
 
 // ==================== 专注会话 ====================
+
+function _persistFocusSession() {
+  chrome.storage.local.set({ _activeFocusSession: {
+    active: _focusSession.active, startTime: _focusSession.startTime,
+    durationMinutes: _focusSession.durationMinutes, endTime: _focusSession.endTime,
+    interruptions: _focusSession.interruptions, domains: Array.from(_focusSession.domains)
+  }});
+}
 
 function startFocusSession(durationMinutes) {
   if (_focusSession.active) {
@@ -536,10 +544,7 @@ function startFocusSession(durationMinutes) {
     domains: new Set()
   };
   // 持久化专注会话状态，防止 service worker 重启丢失
-  chrome.storage.local.set({ _activeFocusSession: {
-    active: true, startTime: now, durationMinutes,
-    endTime: _focusSession.endTime, interruptions: 0
-  }});
+  _persistFocusSession();
   chrome.alarms.create('_focusSessionEnd', { delayInMinutes: durationMinutes });
   chrome.action.setBadgeText({ text: 'F' });
   chrome.action.setBadgeBackgroundColor({ color: '#6366f1' });
@@ -549,10 +554,11 @@ function startFocusSession(durationMinutes) {
 async function endFocusSession(completed = true) {
   if (!_focusSession.active) return;
   const now = Date.now();
-  const actualDuration = Math.floor((now - _focusSession.startTime) / 1000);
+  const startTime = _focusSession.startTime || now;
+  const actualDuration = Math.floor((now - startTime) / 1000);
 
   const session = {
-    startTime: _focusSession.startTime,
+    startTime,
     endTime: now,
     plannedDuration: _focusSession.durationMinutes * 60,
     actualDuration,
@@ -589,6 +595,7 @@ function recordFocusInterruption(domain) {
   if (!_focusSession.active) return;
   _focusSession.interruptions++;
   _focusSession.domains.add(domain);
+  _persistFocusSession();
 }
 
 // 定期兜底同步浏览数据（每5分钟）
@@ -662,7 +669,7 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
       // 如果 service worker 重启导致状态丢失，从 storage 恢复
       if (!_focusSession.active) {
         const { _activeFocusSession: s } = await chrome.storage.local.get('_activeFocusSession');
-        if (s && s.active) _focusSession = { ...s, domains: new Set() };
+        if (s && s.active) _focusSession = { ...s, domains: new Set(s.domains || []) };
       }
       endFocusSession(true).catch(e => console.error('endFocusSession failed:', e));
       showNotification('info', '专注会话完成！你做到了。').catch(e => console.error('showNotification failed:', e));
@@ -888,8 +895,10 @@ async function evaluateRules(domain, category) {
 
     if (rule.type === 'goal') {
       // 目标类型：正向提醒
-      if (cond.operator === 'lte') {
-        await showNotification('info', `目标"${rule.name}"：今日${catName}已 ${durationMin} 分钟，目标 ${targetMin} 分钟。`);
+      if (cond.operator === 'gte') {
+        await showNotification('success', `目标"${rule.name}"达成！今日${catName}已 ${durationMin} 分钟，目标 ${targetMin} 分钟。`);
+      } else if (cond.operator === 'lte') {
+        await showNotification('info', `目标"${rule.name}"进度：今日${catName}已 ${durationMin} 分钟，目标 ${targetMin} 分钟。`);
       }
     } else if (rule.type === 'limit') {
       // 限制类型
