@@ -46,6 +46,11 @@ let _activeTab = {
   startTime: null
 };
 
+// 持久化活跃标签状态（service worker 重启后恢复）
+function _persistActiveTab() {
+  chrome.storage.local.set({ _activeTab: { ..._activeTab } });
+}
+
 // 专注会话状态
 let _focusSession = {
   active: false,
@@ -302,6 +307,7 @@ chrome.windows.onFocusChanged.addListener(async (windowId) => {
       const ctx = await getSharedContext();
       await saveTabDuration(ctx);
       _activeTab = { tabId: null, url: null, title: null, startTime: null };
+      chrome.storage.local.remove('_activeTab');
     } else {
       const [tab] = await chrome.tabs.query({ active: true, windowId });
       if (tab) {
@@ -325,6 +331,7 @@ function startTrackingTab(tab) {
     title: tab.title,
     startTime: Date.now()
   };
+  _persistActiveTab();
 }
 
 // 检查当前标签是否需要干预提醒（可接收预读的共享上下文）
@@ -421,6 +428,8 @@ async function addBrowsingRecord(record) {
   }
 }
 
+const MAX_RECORDS = 10000;
+
 async function flushPendingRecords() {
   _flushTimer = null;
   if (!_pendingRecords.length) return;
@@ -428,9 +437,24 @@ async function flushPendingRecords() {
   // go into a fresh array and get flushed on the next cycle.
   const toFlush = _pendingRecords;
   _pendingRecords = [];
-  const { browsingData = [] } = await chrome.storage.local.get('browsingData');
-  browsingData.push(...toFlush);
-  await chrome.storage.local.set({ browsingData });
+  try {
+    const { browsingData = [] } = await chrome.storage.local.get('browsingData');
+    browsingData.push(...toFlush);
+    // 硬上限：超出时丢弃最旧的记录
+    if (browsingData.length > MAX_RECORDS) {
+      browsingData.splice(0, browsingData.length - MAX_RECORDS);
+    }
+    await chrome.storage.local.set({ browsingData });
+  } catch (e) {
+    // 存储写入失败（如 QUOTA_BYTES 超限），将记录推回缓冲区等待重试
+    _pendingRecords.unshift(...toFlush);
+    if (_pendingRecords.length && !_flushTimer) {
+      // 延迟重试，避免紧密循环
+      _flushTimer = setTimeout(flushPendingRecords, 5000);
+    }
+    console.warn('存储写入失败，已回退记录:', e.message);
+    return;
+  }
   // If new records arrived while we were writing, schedule another flush
   if (_pendingRecords.length && !_flushTimer) {
     _flushTimer = setTimeout(flushPendingRecords, 50);
@@ -513,6 +537,32 @@ chrome.storage.local.get('_activeFocusSession').then(({ _activeFocusSession: s }
     chrome.action.setBadgeText({ text: 'F' });
     chrome.action.setBadgeBackgroundColor({ color: '#6366f1' });
     log('已恢复专注会话状态');
+  }
+});
+
+// 恢复活跃标签状态（service worker 重启后，先刷新已积累的停留时间）
+chrome.storage.local.get('_activeTab').then(async ({ _activeTab: t }) => {
+  if (t && t.startTime && t.url) {
+    // 将 service worker 空闲期间积累的停留时间记录下来
+    const now = Date.now();
+    const ctx = await getSharedContext();
+    const preferences = ctx.preferences;
+    const duration = Math.floor((now - t.startTime) / 1000);
+    if (duration >= preferences.minVisitDurationSeconds) {
+      const overrides = ctx.classificationOverrides ?? {};
+      const feedback = ctx.classificationFeedback ?? {};
+      const classifier = getCachedClassifier(overrides, feedback);
+      let domain = null;
+      try { domain = WebsiteClassifier.normalizeDomain(new URL(t.url).hostname); } catch {}
+      const category = classifier.classify(domain || '', t.title || '', t.url);
+      await addBrowsingRecord({
+        url: t.url, title: t.title, domain, category,
+        visitTime: t.startTime, duration, date: _toLocalDate(t.startTime)
+      });
+    }
+    // 继续追踪同一标签，但从当前时间开始（避免重复计时）
+    _activeTab = { ...t, startTime: now };
+    log('已恢复活跃标签状态，已刷新停留时间');
   }
 });
 
@@ -840,6 +890,14 @@ async function evaluateRules(domain, category) {
   const today = _todayString();
   const now = Date.now();
 
+  // 预聚合：一次性构建今日各分类累计时长 Map（O(n) 替代每条规则 O(n) 过滤）
+  const dailyCategoryDuration = new Map();
+  for (const r of browsingData) {
+    if (r.date === today && r.category) {
+      dailyCategoryDuration.set(r.category, (dailyCategoryDuration.get(r.category) || 0) + (r.duration || 0));
+    }
+  }
+
   // 按 priority 降序排列
   const sorted = rules.filter(r => r.enabled).sort((a, b) => (b.priority || 0) - (a.priority || 0));
 
@@ -857,11 +915,9 @@ async function evaluateRules(domain, category) {
         triggered = true;
       }
     } else if (cond.type === 'category_duration') {
-      // 分类累计时长
+      // 分类累计时长（使用预聚合 Map，O(1) 查找）
       if (cond.category !== category) continue;
-      currentDuration = browsingData
-        .filter(r => r.date === today && r.category === cond.category)
-        .reduce((sum, r) => sum + (r.duration || 0), 0);
+      currentDuration = dailyCategoryDuration.get(cond.category) || 0;
       if (cond.operator === 'gte' && currentDuration >= cond.value) triggered = true;
       if (cond.operator === 'lte' && currentDuration < cond.value) triggered = true;
     } else if (cond.type === 'continuous_duration') {
@@ -926,11 +982,15 @@ async function evaluateRules(domain, category) {
     }
   }
 
+  // 更新 goal/limit 类型的 dailyProgress（复用预聚合 Map，无需再次读取 storage）
+  for (const rule of rules) {
+    if (!rule.condition || rule.condition.type !== 'category_duration') continue;
+    const progress = dailyCategoryDuration.get(rule.condition.category) || 0;
+    if (rule.dailyProgress !== progress) rule.dailyProgress = progress;
+  }
+
   // 保存完整规则列表（包括未启用的规则）
   await _saveRules(rules);
-
-  // 更新规则进度
-  await updateRuleProgress();
 }
 
 // 更新规则进度（goal/limit 类型的 dailyProgress）
@@ -940,14 +1000,19 @@ async function updateRuleProgress() {
 
   const { browsingData = [] } = await chrome.storage.local.get('browsingData');
   const today = _todayString();
-  let changed = false;
 
+  // 预聚合今日各分类时长
+  const dailyCategoryDuration = new Map();
+  for (const r of browsingData) {
+    if (r.date === today && r.category) {
+      dailyCategoryDuration.set(r.category, (dailyCategoryDuration.get(r.category) || 0) + (r.duration || 0));
+    }
+  }
+
+  let changed = false;
   for (const rule of rules) {
     if (!rule.condition || rule.condition.type !== 'category_duration') continue;
-    const cat = rule.condition.category;
-    const progress = browsingData
-      .filter(r => r.date === today && r.category === cat)
-      .reduce((sum, r) => sum + (r.duration || 0), 0);
+    const progress = dailyCategoryDuration.get(rule.condition.category) || 0;
     if (rule.dailyProgress !== progress) {
       rule.dailyProgress = progress;
       changed = true;

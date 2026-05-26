@@ -2053,7 +2053,19 @@ async function joinLeaderboard() {
 }
 
 async function loadAnalytics() {
-  const storage = await chrome.storage.local.get(['browsingData', 'classificationOverrides', 'classificationFeedback', 'analysisDays']);
+  let storage;
+  try {
+    storage = await chrome.storage.local.get(['browsingData', 'classificationOverrides', 'classificationFeedback', 'analysisDays']);
+  } catch (e) {
+    console.error('存储读取失败:', e);
+    renderMetrics([]);
+    renderCategoryList([], new WebsiteClassifier());
+    currentClassifiedData = [];
+    renderDomainList([]);
+    renderTrendChart([]);
+    renderHourlyChart([]);
+    return { count: 0, topCategoryText: '存储读取失败，请重试。' };
+  }
   const browsingData = validateBrowsingData(storage.browsingData);
   if (!browsingData.length) {
     renderMetrics([]);
