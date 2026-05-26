@@ -50,9 +50,17 @@ global.chrome = {
 const fs = require('fs');
 const vm = require('vm');
 
+// Strip ES module import/export syntax for vm sandbox compatibility
+function stripModuleSyntax(code) {
+  return code
+    .replace(/^import\s+.+?from\s+['"].*?['"];?\s*$/gm, '')
+    .replace(/^export\s+(function|class|const|let|var|async\s+function)\s/gm, '$1 ')
+    .replace(/^export\s+\{[^}]*\};?\s*$/gm, '');
+}
+
 // Load modules using IIFE wrapper to capture class declarations
 function loadModule(filename, extraGlobals = {}, returnExpr) {
-  const code = fs.readFileSync(filename, 'utf8');
+  const code = stripModuleSyntax(fs.readFileSync(filename, 'utf8'));
   const sandbox = { console, Math, Date, Set, Map, Array, Object, JSON, String, Number, RegExp, URL, setTimeout, clearTimeout, parseInt, parseFloat, isNaN, isFinite, Infinity, NaN, undefined, ...extraGlobals };
   const ctx = vm.createContext(sandbox);
   const wrapped = '(function() {' + code + '\n; return ' + returnExpr + '; })()';
@@ -65,7 +73,8 @@ const dsExports = loadModule('dataSync.js', {
   chrome,
   fetch: () => Promise.resolve({ ok: true, json: () => Promise.resolve({}) }),
   module: { exports: {} },
-  crypto: { randomUUID: () => 'test-uuid' }
+  crypto: { randomUUID: () => 'test-uuid' },
+  _toLocalDate: function(ts) { const d = new Date(ts); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; }
 }, '{ compressRecords, decompressRecords, formatDuration, validateBrowsingData, getPreferences }');
 
 // 本地日期工具（与 dataProcessor.js / dataSync.js 保持一致）
@@ -75,7 +84,7 @@ function _toLocalDate(ts) {
 }
 
 // Load background.js utility functions
-const bgCode = fs.readFileSync('background.js', 'utf8');
+const bgCode = stripModuleSyntax(fs.readFileSync('background.js', 'utf8'));
 const bgSandbox = {
   console, Math, Date, Set, Map, Array, Object, JSON, String, Number, RegExp, URL,
   setTimeout, clearTimeout, setInterval, clearInterval, parseInt, parseFloat,
@@ -83,7 +92,12 @@ const bgSandbox = {
   chrome,
   importScripts: () => {}, // no-op for Node.js
   fetch: () => Promise.resolve({ ok: true }),
-  Response: class Response {}
+  Response: class Response {},
+  // Provide symbols that background.js now imports via ES modules
+  WebsiteClassifier: dpExports.WebsiteClassifier,
+  _toLocalDate: _toLocalDate,
+  DataSync: dsExports.DataSync || (class DataSync { constructor() {} }),
+  getPreferences: dsExports.getPreferences
 };
 const bgCtx = vm.createContext(bgSandbox);
 vm.runInContext(bgCode, bgCtx);

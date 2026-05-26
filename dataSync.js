@@ -1,5 +1,7 @@
 // BrowseMind 数据同步模块 - 与后端服务通信
 
+import { _toLocalDate } from './dataProcessor.js';
+
 const _syncLog = (...args) => { if (typeof DEBUG !== 'undefined' && DEBUG) console.log('[DataSync]', ...args); };
 
 const DEFAULT_API_BASE_URL = 'http://119.29.55.112:8000';
@@ -35,14 +37,8 @@ const DEFAULT_PREFERENCES = {
 // 模块级缓存：避免每次调用都重新计算 Object.keys
 const ALL_PREF_KEYS = Object.keys(DEFAULT_PREFERENCES);
 
-// 日期工具（本地时间，不能用 toISOString 因为它返回 UTC）
-function _toLocalDate(ts) {
-  const d = new Date(ts);
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-}
-
 // 统一获取偏好设置（供 popup/dashboard/background 共用）
-async function getPreferences() {
+export async function getPreferences() {
   const stored = await chrome.storage.local.get(ALL_PREF_KEYS);
   const defaults = DEFAULT_PREFERENCES;
   return {
@@ -75,12 +71,12 @@ async function getPreferences() {
   };
 }
 
-function escapeHtml(text) {
+export function escapeHtml(text) {
   return (text || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
 
 // 数据验证：确保浏览记录数组有效
-function validateBrowsingData(data) {
+export function validateBrowsingData(data) {
   if (!Array.isArray(data)) return [];
   return data.filter(r => r && typeof r === 'object' && r.url && r.visitTime).map(r => {
     // 确保 date 字段存在且格式正确
@@ -92,7 +88,7 @@ function validateBrowsingData(data) {
 }
 
 // 压缩浏览记录：移除冗余字段，缩短键名
-function compressRecords(records) {
+export function compressRecords(records) {
   return records.map(r => {
     const compressed = {};
     if (r.url) compressed.u = r.url;
@@ -107,7 +103,7 @@ function compressRecords(records) {
 }
 
 // 解压浏览记录：恢复完整字段名
-function decompressRecords(records) {
+export function decompressRecords(records) {
   return records.map(r => ({
     url: r.u || '',
     title: r.t || '',
@@ -120,7 +116,7 @@ function decompressRecords(records) {
 }
 
 // 带重试的 fetch 封装
-async function fetchWithRetry(url, options = {}, maxRetries = 2) {
+export async function fetchWithRetry(url, options = {}, maxRetries = 2) {
   for (let i = 0; i <= maxRetries; i++) {
     try {
       return await fetch(url, options);
@@ -131,7 +127,7 @@ async function fetchWithRetry(url, options = {}, maxRetries = 2) {
   }
 }
 
-function formatDuration(seconds) {
+export function formatDuration(seconds) {
   const total = Math.max(0, Math.floor(seconds || 0));
   if (total < 60) return `${total}秒`;
   const minutes = Math.floor(total / 60);
@@ -145,7 +141,7 @@ function formatDuration(seconds) {
 let _cachedAuthToken = null;
 let _authTokenTime = 0;
 const _AUTH_TOKEN_TTL = 60000; // 60 秒刷新一次
-async function authFetch(url, options = {}) {
+export async function authFetch(url, options = {}) {
   if (!_cachedAuthToken || Date.now() - _authTokenTime > _AUTH_TOKEN_TTL) {
     const { authToken } = await chrome.storage.local.get('authToken');
     _cachedAuthToken = authToken || '';
@@ -156,7 +152,7 @@ async function authFetch(url, options = {}) {
   return fetch(url, { ...options, headers });
 }
 
-class DataSync {
+export class DataSync {
   constructor(apiBaseUrl = DEFAULT_API_BASE_URL) {
     this.apiBaseUrl = apiBaseUrl;
     this.userId = null;
@@ -608,5 +604,5 @@ class DataSync {
 
 // 导出模块
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = DataSync;
+  module.exports = { DataSync, getPreferences, escapeHtml, validateBrowsingData, compressRecords, decompressRecords, fetchWithRetry, formatDuration, authFetch };
 }

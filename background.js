@@ -1,7 +1,7 @@
 // BrowseMind 后台服务 - 负责监听标签页活动和记录浏览数据
 
-importScripts('dataProcessor.js', 'dataSync.js');
-// getPreferences(), DEFAULT_API_BASE_URL, DEFAULT_PREFERENCES are defined in dataSync.js
+import { WebsiteClassifier, _toLocalDate } from './dataProcessor.js';
+import { DataSync, getPreferences } from './dataSync.js';
 
 const DEBUG = false;
 function log(...args) { if (DEBUG) console.log('[BrowseMind]', ...args); }
@@ -9,10 +9,6 @@ function log(...args) { if (DEBUG) console.log('[BrowseMind]', ...args); }
 // 日期工具（本地时间，不能用 toISOString 因为它返回 UTC）
 function _todayString() {
   const d = new Date();
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-}
-function _toLocalDate(ts) {
-  const d = new Date(ts);
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 

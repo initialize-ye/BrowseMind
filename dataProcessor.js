@@ -1,7 +1,7 @@
 // BrowseMind 数据处理模块 - 清洗、分类、统计
 
 // 日期工具（本地时间，不能用 toISOString 因为它返回 UTC）
-function _toLocalDate(ts) {
+export function _toLocalDate(ts) {
   const d = new Date(ts);
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
@@ -9,7 +9,7 @@ function _toLocalDate(ts) {
 /**
  * 数据清洗：提取域名、去重、分组
  */
-class DataProcessor {
+export class DataProcessor {
   constructor(rawData) {
     this.rawData = rawData;
     this.processedData = [];
@@ -111,7 +111,7 @@ class DataProcessor {
 /**
  * 网站分类器 - 基于规则的分类系统
  */
-class WebsiteClassifier {
+export class WebsiteClassifier {
   // 分类名称映射
   static CATEGORY_NAMES = { entertainment: '娱乐', social: '社交', learning: '学习', coding: '编程', tools: '工具', other: '其他' };
   static CATEGORIES = ['learning', 'coding', 'entertainment', 'social', 'tools', 'other'];
@@ -503,7 +503,7 @@ class WebsiteClassifier {
 /**
  * 统计分析器
  */
-class StatisticsAnalyzer {
+export class StatisticsAnalyzer {
   constructor(data) {
     this.data = data;
     this._cache = null;
@@ -572,7 +572,7 @@ class StatisticsAnalyzer {
  * 本地高级分析器（后端不可用时的 fallback）
  * 移植自 backend/advanced_analyzer.py
  */
-class LocalAdvancedAnalyzer {
+export class LocalAdvancedAnalyzer {
   static DISTRACTION_CATEGORIES = new Set(['entertainment', 'social']); // 干扰类分类
   static FOCUS_CATEGORIES = new Set(['learning', 'coding', 'tools']); // 专注类分类
   static HIGH_FREQUENCY_VISITS = 10; // 高频访问阈值（次/天）
@@ -758,7 +758,7 @@ class LocalAdvancedAnalyzer {
 }
 
 // ==================== 习惯评分 ====================
-class HabitScorer {
+export class HabitScorer {
   constructor(browsingData, focusSessions = []) {
     this.data = browsingData;
     this.focusSessions = focusSessions;

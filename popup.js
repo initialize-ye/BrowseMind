@@ -1,4 +1,9 @@
 // BrowseMind Popup 脚本 - 展示浏览数据统计（图表增强版）
+/* global Chart */
+
+import { DataProcessor, WebsiteClassifier, StatisticsAnalyzer, LocalAdvancedAnalyzer, HabitScorer } from './dataProcessor.js';
+import { DataSync, getPreferences, escapeHtml, validateBrowsingData, formatDuration, authFetch } from './dataSync.js';
+import { chartAnimation, todayString, toLocalDate, extractDomain, calculateDailyTrend, getChartPalette, invalidateChartPalette, getChartPaletteWithAlpha, applyAccentColor, getCategoryColors, CATEGORY_MAP, GOAL_TYPE_NAMES, renderBlackholesToContainer } from './shared.js';
 
 // 通用确认弹窗（替代原生 confirm）
 function showConfirm(message) {

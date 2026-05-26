@@ -1,22 +1,24 @@
 // BrowseMind 共享工具模块 - popup/dashboard 共用的工具函数和常量
 
+import { escapeHtml } from './dataSync.js';
+
 // ==================== 动画偏好 ====================
-const prefersReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-const chartAnimation = prefersReducedMotion ? false : undefined;
+export const prefersReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+export const chartAnimation = prefersReducedMotion ? false : undefined;
 
 // ==================== 日期工具 ====================
-function todayString() {
+export function todayString() {
   const d = new Date();
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
-function toLocalDate(ts) {
+export function toLocalDate(ts) {
   const d = new Date(ts);
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
 // ==================== URL 工具 ====================
-function extractDomain(url) {
+export function extractDomain(url) {
   try {
     return WebsiteClassifier.normalizeDomain(new URL(url).hostname);
   } catch {
@@ -25,7 +27,7 @@ function extractDomain(url) {
 }
 
 // ==================== 数据聚合 ====================
-function calculateDailyTrend(data, days = 7) {
+export function calculateDailyTrend(data, days = 7) {
   const dailyStats = {};
   data.forEach(record => {
     const date = record.date;
@@ -40,7 +42,7 @@ function calculateDailyTrend(data, days = 7) {
 let _chartPaletteCache = null;
 let _chartPaletteTheme = null;
 
-function getChartPalette() {
+export function getChartPalette() {
   const theme = document.documentElement.dataset.theme || 'light';
   const scheme = document.documentElement.dataset.chartScheme || 'default';
   const key = `${theme}-${scheme}`;
@@ -51,12 +53,12 @@ function getChartPalette() {
   return _chartPaletteCache;
 }
 
-function invalidateChartPalette() {
+export function invalidateChartPalette() {
   _chartPaletteCache = null;
 }
 
 // 返回带透明度的调色板，alpha ∈ [0,1]
-function getChartPaletteWithAlpha(alpha) {
+export function getChartPaletteWithAlpha(alpha) {
   const pal = getChartPalette();
   return pal.map(hex => {
     if (!/^#[0-9a-f]{6}$/i.test(hex)) return hex; // 非标准 hex 直接返回
@@ -68,7 +70,7 @@ function getChartPaletteWithAlpha(alpha) {
 }
 
 // ==================== 主题应用工具 ====================
-function applyAccentColor(hex) {
+export function applyAccentColor(hex) {
   const root = document.documentElement;
   if (!hex) {
     root.removeAttribute('data-accent');
@@ -85,7 +87,7 @@ function applyAccentColor(hex) {
 
 // ==================== 分类颜色映射 ====================
 // 分类名 → 调色板索引
-const CATEGORY_PALETTE_MAP = {
+export const CATEGORY_PALETTE_MAP = {
   learning: 0,
   coding: 1,
   social: 2,
@@ -95,7 +97,7 @@ const CATEGORY_PALETTE_MAP = {
 };
 
 // 获取分类颜色对象 { learning: color, coding: color, ... }
-function getCategoryColors() {
+export function getCategoryColors() {
   const p = getChartPalette();
   return {
     learning: p[0] || '#6366f1',
@@ -108,14 +110,14 @@ function getCategoryColors() {
 }
 
 // ==================== 目标类型映射 ====================
-const CATEGORY_MAP = {
+export const CATEGORY_MAP = {
   daily_learning: 'learning',
   daily_entertainment: 'entertainment',
   daily_coding: 'coding',
   daily_social: 'social'
 };
 
-const GOAL_TYPE_NAMES = {
+export const GOAL_TYPE_NAMES = {
   daily_learning: '每日学习时长',
   daily_entertainment: '每日娱乐时长限制',
   daily_coding: '每日编程时长',
@@ -123,13 +125,13 @@ const GOAL_TYPE_NAMES = {
 };
 
 // ==================== 网格颜色 ====================
-function getGridColor() {
+export function getGridColor() {
   const cs = getComputedStyle(document.documentElement);
   return cs.getPropertyValue('--chart-grid').trim() || 'oklch(88% 0.01 58 / 0.5)';
 }
 
 // ==================== 时间黑洞渲染（popup/dashboard 共用） ====================
-function renderBlackholesToContainer(container, blackholes, options = {}) {
+export function renderBlackholesToContainer(container, blackholes, options = {}) {
   const { maxItems = 5, emptyMsg = '没有明显的时间黑洞。', useShortLabels = false } = options;
   if (!container || !blackholes || !blackholes.topBlackholes || !blackholes.topBlackholes.length) {
     if (container) container.innerHTML = `<div class="empty">${escapeHtml(emptyMsg)}</div>`;

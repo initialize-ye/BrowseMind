@@ -1,6 +1,10 @@
 // BrowseMind 仪表盘 - 数据可视化与分析工作台
-// getPreferences(), DEFAULT_API_BASE_URL, DEFAULT_PREFERENCES, escapeHtml are defined in dataSync.js
-// getChartPalette, invalidateChartPalette, prefersReducedMotion, chartAnimation, CATEGORY_MAP, GOAL_TYPE_NAMES, todayString, getGridColor are in shared.js
+/* global Chart */
+
+import { DataProcessor, WebsiteClassifier, StatisticsAnalyzer, LocalAdvancedAnalyzer, HabitScorer } from './dataProcessor.js';
+import { DataSync, getPreferences, escapeHtml, validateBrowsingData, fetchWithRetry, formatDuration, authFetch } from './dataSync.js';
+import { prefersReducedMotion, chartAnimation, todayString, toLocalDate, extractDomain, calculateDailyTrend, getChartPalette, invalidateChartPalette, getChartPaletteWithAlpha, applyAccentColor, getCategoryColors, CATEGORY_MAP, GOAL_TYPE_NAMES, getGridColor } from './shared.js';
+
 const DEBUG = false;
 
 let palette = getChartPalette();
