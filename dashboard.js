@@ -1914,7 +1914,7 @@ async function stopFocusSession() {
 async function loadReports(reportType) {
   try {
     const reportList = document.getElementById('reportList');
-    if (reportList) reportList.innerHTML = '<div class="empty-line">正在加载报告...</div>';
+    if (reportList) reportList.innerHTML = '<div class="empty-line" style="text-align:center;padding:20px;"><div class="spinner"></div><div style="color:var(--muted);font-size:13px;">正在加载报告...</div></div>';
     await initDataSync();
     if (!(await cachedCheckConnection())) {
       renderReports([]);
@@ -1938,7 +1938,7 @@ async function loadReports(reportType) {
 }
 async function loadLatestAIAnalysis() {
   const container = document.getElementById('aiAnalysisResult');
-  if (container) container.innerHTML = '<div class="empty-line">正在加载 AI 分析...</div>';
+  if (container) container.innerHTML = '<div class="empty-line" style="text-align:center;padding:20px;"><div class="spinner"></div><div style="color:var(--muted);font-size:13px;">正在加载 AI 分析...</div></div>';
   try {
     await initDataSync();
     if (!(await cachedCheckConnection())) {
@@ -1987,7 +1987,7 @@ async function refreshInsights() {
 // ==================== 排行榜 ====================
 async function loadLeaderboard() {
   const container = document.getElementById('leaderboardContent');
-  if (container) container.innerHTML = '<div class="empty-line">正在加载排行榜...</div>';
+  if (container) container.innerHTML = '<div class="empty-line" style="text-align:center;padding:20px;"><div class="spinner"></div><div style="color:var(--muted);font-size:13px;">正在加载排行榜...</div></div>';
   try {
     await initDataSync();
     if (!(await cachedCheckConnection())) {
