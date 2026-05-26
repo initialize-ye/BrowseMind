@@ -460,6 +460,24 @@ function updateUI(stats, data, categoryStats, todayStats, classifier) {
   // 更新今日分类统计
   updateTodayCategoryStats(todayStats, classifier);
 
+  // 生产力指数：(学习 + 编程) / 总时长
+  const prodBar = document.getElementById('productivityBar');
+  if (prodBar && todayStats && todayStats.length) {
+    const totalToday = todayStats.reduce((s, r) => s + (r.totalDuration || 0), 0);
+    const productive = todayStats.filter(r => r.category === 'learning' || r.category === 'coding').reduce((s, r) => s + (r.totalDuration || 0), 0);
+    const pct = totalToday > 0 ? Math.round(productive / totalToday * 100) : 0;
+    const scoreEl = document.getElementById('productivityScore');
+    const fillEl = document.getElementById('productivityFill');
+    if (scoreEl) scoreEl.textContent = pct + '%';
+    if (fillEl) {
+      fillEl.style.width = pct + '%';
+      if (pct >= 60) fillEl.style.background = 'var(--green)';
+      else if (pct >= 30) fillEl.style.background = 'var(--yellow)';
+      else fillEl.style.background = 'var(--red)';
+    }
+    prodBar.style.display = totalToday > 0 ? 'block' : 'none';
+  }
+
   // 显示最近访问记录
   _popupAllRecords = data.slice().sort((a, b) => b.visitTime - a.visitTime);
   const search = (document.getElementById('recordSearchInput')?.value || '').toLowerCase().trim();

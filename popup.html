@@ -406,6 +406,15 @@
           <div class="stat-label">习惯评分</div>
         </div>
       </div>
+      <div id="productivityBar" style="display:none;margin-bottom:var(--space-4);padding:8px 12px;background:var(--surface);border:1px solid var(--line);border-radius:var(--radius-sm);box-shadow:var(--shadow);">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px;font-size:12px;">
+          <span style="color:var(--muted);">生产力指数</span>
+          <span id="productivityScore" style="font-weight:700;font-variant-numeric:tabular-nums;">--</span>
+        </div>
+        <div style="height:5px;border-radius:3px;background:var(--surface-2);overflow:hidden;">
+          <div id="productivityFill" style="height:100%;border-radius:3px;transition:width 0.5s ease-out,width 0.3s;background:var(--green);width:0%;"></div>
+        </div>
+      </div>
 
       <div id="summaryCard" style="display:none;padding:10px 12px;margin-bottom:var(--space-4);border-radius:var(--radius-sm);background:var(--surface);border:1px solid var(--line);font-size:12px;color:var(--muted);align-items:center;gap:var(--space-3);box-shadow:var(--shadow);"></div>
 
