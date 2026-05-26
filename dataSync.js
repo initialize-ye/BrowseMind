@@ -143,10 +143,13 @@ function formatDuration(seconds) {
 
 // 带认证头的 fetch 封装（供 popup/dashboard 直接调用后端 API 时使用）
 let _cachedAuthToken = null;
+let _authTokenTime = 0;
+const _AUTH_TOKEN_TTL = 60000; // 60 秒刷新一次
 async function authFetch(url, options = {}) {
-  if (!_cachedAuthToken) {
+  if (!_cachedAuthToken || Date.now() - _authTokenTime > _AUTH_TOKEN_TTL) {
     const { authToken } = await chrome.storage.local.get('authToken');
     _cachedAuthToken = authToken || '';
+    _authTokenTime = Date.now();
   }
   const headers = { ...(options.headers || {}) };
   if (_cachedAuthToken) headers['X-Auth-Token'] = _cachedAuthToken;
@@ -359,7 +362,14 @@ class DataSync {
   // extractDomain 已移至 shared.js
 
   // 从服务器拉取浏览记录，按 url+visitTime 去重后合并到本地
+  _pullMutex = Promise.resolve();
   async pullFromServer() {
+    // 串行化并发 pull 调用，防止 read-modify-write 竞态
+    const prev = this._pullMutex;
+    let release;
+    this._pullMutex = new Promise(r => { release = r; });
+    await prev;
+    try {
     await this.initUserId();
     const authHeaders = await this._getAuthHeaders();
     const response = await fetchWithRetry(
@@ -397,6 +407,7 @@ class DataSync {
       await chrome.storage.local.set({ browsingData });
       _syncLog(`从服务器拉取了 ${added} 条新记录`);
     }
+    } finally { release(); }
   }
 
   // 检查服务器连接
@@ -411,7 +422,7 @@ class DataSync {
       return this._connectionPromise;
     }
     this._connectionTime = now;
-    this._connectionPromise = this._doCheckConnection();
+    this._connectionPromise = this._doCheckConnection().catch(() => false);
     return this._connectionPromise;
   }
 
@@ -515,7 +526,7 @@ class DataSync {
 
     const cloudRules = cloudData.rules || {};
     const cloudUpdatedAt = cloudData.updated_at ? new Date(cloudData.updated_at).getTime() : 0;
-    const { rulesSyncTime = 0, classificationOverrides = {} } = await chrome.storage.local.get(['rulesSyncTime', 'classificationOverrides']);
+    const { classificationRulesSyncTime: rulesSyncTime = 0, classificationOverrides = {} } = await chrome.storage.local.get(['classificationRulesSyncTime', 'classificationOverrides']);
 
     if (!cloudUpdatedAt) {
       // 云端无规则，推送本地
@@ -525,14 +536,14 @@ class DataSync {
         body: JSON.stringify(classificationOverrides)
       });
       if (!resp.ok) return { action: 'skip', message: `推送分类规则失败: ${resp.status}` };
-      await chrome.storage.local.set({ rulesSyncTime: Date.now() });
+      await chrome.storage.local.set({ classificationRulesSyncTime: Date.now() });
       return { action: 'push', message: '首次同步：已推送本地分类规则到云端' };
     }
 
     if (cloudUpdatedAt > rulesSyncTime) {
       // 云端更新，合并到本地（两边都有的取最新，只一边有的保留）
       const merged = { ...classificationOverrides, ...cloudRules };
-      await chrome.storage.local.set({ classificationOverrides: merged, rulesSyncTime: Date.now() });
+      await chrome.storage.local.set({ classificationOverrides: merged, classificationRulesSyncTime: Date.now() });
       return { action: 'pull', message: '已从云端合并分类规则' };
     }
 
@@ -543,7 +554,7 @@ class DataSync {
       body: JSON.stringify(classificationOverrides)
     });
     if (!resp.ok) return { action: 'skip', message: `推送分类规则失败: ${resp.status}` };
-    await chrome.storage.local.set({ rulesSyncTime: Date.now() });
+    await chrome.storage.local.set({ classificationRulesSyncTime: Date.now() });
     return { action: 'push', message: '已推送本地分类规则到云端' };
   }
 
