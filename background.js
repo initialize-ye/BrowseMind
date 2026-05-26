@@ -80,6 +80,21 @@ chrome.runtime.onInstalled.addListener(async () => {
   }
 });
 
+// Service worker 即将终止时，刷新待写入的浏览记录
+chrome.runtime.onSuspend?.addListener(() => {
+  if (_pendingRecords.length && _flushTimer) {
+    clearTimeout(_flushTimer);
+    _flushTimer = null;
+    // 同步写入（onSuspend 不保证异步完成，但值得尝试）
+    chrome.storage.local.get('browsingData').then(({ browsingData = [] }) => {
+      browsingData.push(..._pendingRecords);
+      if (browsingData.length > MAX_RECORDS) browsingData.splice(0, browsingData.length - MAX_RECORDS);
+      _pendingRecords = [];
+      chrome.storage.local.set({ browsingData });
+    }).catch(() => {});
+  }
+});
+
 // 首次启动或升级时：将旧设置迁移为规则，或创建默认规则
 async function migrateOrCreateRules() {
   const { rules: rulesJson } = await chrome.storage.local.get('rules');

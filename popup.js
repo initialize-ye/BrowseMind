@@ -212,6 +212,7 @@ async function loadFocusStatus() {
 let _siteTrackerTimer = null;
 function updateCurrentSite() {
   chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+    if (chrome.runtime.lastError) return;
     const bar = document.getElementById('currentSiteBar');
     const nameEl = document.getElementById('currentSiteName');
     const timeEl = document.getElementById('currentSiteTime');

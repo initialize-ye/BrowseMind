@@ -574,6 +574,8 @@ let _domainTrendChart = null;
 
 function showDomainDetail(domain) {
   const modal = document.getElementById('domainDetailModal');
+  // 清理上一次的 Escape 监听器，防止重复打开时泄漏
+  if (modal._escHandler) { document.removeEventListener('keydown', modal._escHandler); modal._escHandler = null; }
   const title = document.getElementById('domainDetailTitle');
   const stats = document.getElementById('domainDetailStats');
   const recordsDiv = document.getElementById('domainDetailRecords');
