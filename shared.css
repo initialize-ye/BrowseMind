@@ -209,7 +209,6 @@ button.ghost.active {
   background: var(--accent-soft);
   border-color: var(--accent);
 }
-}
 
 button.danger {
   color: var(--red);
