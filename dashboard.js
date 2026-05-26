@@ -267,12 +267,13 @@ async function switchSidebarTab(tab, options = {}) {
     renderNotificationHistory();
   }
   if (tab === 'insights') {
-    loadLatestAIAnalysis().catch(() => {});
-    loadAdvancedInsights().catch(() => {});
-    loadReports().catch(() => {});
-    loadFocusStats().catch(() => {});
-    loadLeaderboard().catch(() => {});
-    renderProductivityPanel().catch(() => {});
+    const swallow = (name, fn) => fn().catch(e => { if (DEBUG) console.warn(`${name} 加载失败:`, e); });
+    swallow('AI 分析', loadLatestAIAnalysis);
+    swallow('高级洞察', loadAdvancedInsights);
+    swallow('报告', loadReports);
+    swallow('专注', loadFocusStats);
+    swallow('排行榜', loadLeaderboard);
+    swallow('效率报告', renderProductivityPanel);
   }
 }
 function applyPreferencesToForm(preferences) {
@@ -299,7 +300,6 @@ function applyPreferencesToForm(preferences) {
   // 通知
   document.getElementById('notificationSoundInput').checked = preferences.notificationSound !== false;
 }
-function updateInterventionWarning() { /* no-op: rule engine manages its own state */ }
 async function loadPreferences() {
   const preferences = await getPreferences();
   applyPreferencesToForm(preferences);
@@ -498,7 +498,8 @@ function renderHabitCard(classifiedData) {
     const recommendation = scorer.getRecommendation(score);
     const scoreColor = score >= 70 ? 'var(--green)' : score >= 40 ? 'var(--yellow)' : 'var(--red)';
     const prodPct = Math.round(productivity * 100);
-    content.innerHTML = `<div style="text-align:center;min-width:80px;"><div style="font-size:42px;font-weight:800;letter-spacing:-0.04em;color:${scoreColor};line-height:1;">${score ?? '--'}</div><div style="font-size:11px;color:var(--muted);margin-top:4px;">今日评分</div></div><div style="flex:1;min-width:0;"><div style="display:flex;gap:var(--space-4);margin-bottom:var(--space-2);"><div><span style="font-size:11px;color:var(--muted);">生产力指数</span><div style="font-size:18px;font-weight:700;color:var(--accent);">${prodPct}%</div></div></div><p style="font-size:13px;color:var(--muted);line-height:1.5;">${escapeHtml(recommendation)}</p></div>`;
+    const safeScore = score != null ? escapeHtml(String(score)) : '--';
+    content.innerHTML = `<div style="text-align:center;min-width:80px;"><div style="font-size:42px;font-weight:800;letter-spacing:-0.04em;color:${scoreColor};line-height:1;">${safeScore}</div><div style="font-size:11px;color:var(--muted);margin-top:4px;">今日评分</div></div><div style="flex:1;min-width:0;"><div style="display:flex;gap:var(--space-4);margin-bottom:var(--space-2);"><div><span style="font-size:11px;color:var(--muted);">生产力指数</span><div style="font-size:18px;font-weight:700;color:var(--accent);">${escapeHtml(String(prodPct))}%</div></div></div><p style="font-size:13px;color:var(--muted);line-height:1.5;">${escapeHtml(recommendation)}</p></div>`;
     card.style.display = '';
 
     // 渲染 14 天趋势图
@@ -1189,23 +1190,26 @@ function renderHeatmap(browsingData) {
     const dom = (r.domain || '').replace(/^www\./, '');
     dateDomainMap[d][dom] = (dateDomainMap[d][dom] || 0) + (r.duration || 0);
   }
+  let _lastHeatmapCell = null;
   grid.onmousemove = (e) => {
     const cell = e.target.closest('.heatmap-cell');
-    if (!cell) { tip.classList.remove('visible'); return; }
-    const dateStr = cell.dataset.date;
-    const d = new Date(dateStr + 'T00:00:00');
-    const dur = Number(cell.dataset.duration);
-    const label = dur > 0 ? `<span class="tip-count">${formatDuration(dur)}</span> 浏览时间` : '无浏览数据';
-    const dateLabel = `${weekdays[d.getDay()]}，${monthFull[d.getMonth()]}${d.getDate()}日`;
-    let domainHtml = '';
-    if (dur > 0 && dateDomainMap[dateStr]) {
-      const top3 = Object.entries(dateDomainMap[dateStr]).sort((a, b) => b[1] - a[1]).slice(0, 3);
-      domainHtml = top3.map(([dom, dur2]) => `<br><span class="tip-date">${escapeHtml(dom)} ${formatDuration(dur2)}</span>`).join('');
+    if (!cell) { tip.classList.remove('visible'); _lastHeatmapCell = null; return; }
+    if (cell !== _lastHeatmapCell) {
+      _lastHeatmapCell = cell;
+      const dateStr = cell.dataset.date;
+      const d = new Date(dateStr + 'T00:00:00');
+      const dur = Number(cell.dataset.duration);
+      const label = dur > 0 ? `<span class="tip-count">${escapeHtml(formatDuration(dur))}</span> 浏览时间` : '无浏览数据';
+      const dateLabel = `${weekdays[d.getDay()]}，${monthFull[d.getMonth()]}${d.getDate()}日`;
+      let domainHtml = '';
+      if (dur > 0 && dateDomainMap[dateStr]) {
+        const top3 = Object.entries(dateDomainMap[dateStr]).sort((a, b) => b[1] - a[1]).slice(0, 3);
+        domainHtml = top3.map(([dom, dur2]) => `<br><span class="tip-date">${escapeHtml(dom)} ${escapeHtml(formatDuration(dur2))}</span>`).join('');
+      }
+      tip.innerHTML = `${label}<br><span class="tip-date">${dateLabel}</span>${domainHtml}`;
     }
-    tip.innerHTML = `${label}<br><span class="tip-date">${dateLabel}</span>${domainHtml}`;
     // 视口边界防溢出
     const tipW = tip.offsetWidth || 120;
-    const tipH = tip.offsetHeight || 40;
     const x = Math.min(e.clientX + 12, window.innerWidth - tipW - 8);
     const y = Math.max(e.clientY - 40, 8);
     tip.style.transform = `translate(${x}px, ${y}px)`;
@@ -1334,7 +1338,7 @@ function _setupTimelineObserver(list, catColors) {
     if (entries[0].isIntersecting) {
       _appendTimelineItems(list, catColors);
     }
-  }, { root: list, threshold: 0 });
+  }, { root: null, threshold: 0 });
   _timelineObserver.observe(sentinel);
 }
 
@@ -1648,10 +1652,12 @@ function renderComparison(data, p1Days, p2Days) {
     pctColor = capped > 5 ? 'var(--red)' : capped < -5 ? 'var(--green)' : 'var(--muted)';
   }
 
+  const safeP1 = escapeHtml(String(p1Days));
+  const safeP2 = escapeHtml(String(p2Days));
   let html = `<div class="insight-cards">
-    <div class="insight-card"><span>时长变化</span><strong style="color:${pctColor}">${pctText}</strong><small>${absIcon}${formatDuration(Math.abs(absDiff))}</small></div>
-    <div class="insight-card"><span>近 ${p1Days} 天</span><strong>${data.period1.total_visits}</strong><small>${formatDuration(p1Dur)}</small></div>
-    <div class="insight-card"><span>${p2Days} 天前</span><strong>${data.period2.total_visits}</strong><small>${formatDuration(p2Dur)}</small></div>
+    <div class="insight-card"><span>时长变化</span><strong style="color:${pctColor}">${escapeHtml(pctText)}</strong><small>${absIcon}${escapeHtml(formatDuration(Math.abs(absDiff)))}</small></div>
+    <div class="insight-card"><span>近 ${safeP1} 天</span><strong>${Number(data.period1.total_visits)}</strong><small>${escapeHtml(formatDuration(p1Dur))}</small></div>
+    <div class="insight-card"><span>${safeP2} 天前</span><strong>${Number(data.period2.total_visits)}</strong><small>${escapeHtml(formatDuration(p2Dur))}</small></div>
   </div>`;
 
   // 分类占比变化（仅显示有变化的）
@@ -1664,7 +1670,7 @@ function renderComparison(data, p1Days, p2Days) {
       const catName = escapeHtml(WebsiteClassifier.CATEGORY_NAMES[cat] || cat);
       const deltaColor = info.delta > 0 ? 'var(--red)' : info.delta < 0 ? 'var(--green)' : 'var(--muted)';
       const arrow = info.delta > 0 ? '↑' : info.delta < 0 ? '↓' : '';
-      html += `<div class="domain-row"><div><div class="domain-name">${catName}</div><div class="domain-meta">${p1Days}天 ${info.period1_pct}% · ${p2Days}天前 ${info.period2_pct}%</div></div><div style="color:${deltaColor};font-weight:600;font-size:13px;">${arrow} ${Math.abs(info.delta)}%</div></div>`;
+      html += `<div class="domain-row"><div><div class="domain-name">${catName}</div><div class="domain-meta">${safeP1}天 ${escapeHtml(String(info.period1_pct))}% · ${safeP2}天前 ${escapeHtml(String(info.period2_pct))}%</div></div><div style="color:${deltaColor};font-weight:600;font-size:13px;">${arrow} ${Math.abs(info.delta)}%</div></div>`;
     }
     html += '</div>';
   }
@@ -1792,7 +1798,7 @@ function calculateFocusStreak(sessions) {
   );
   let streak = 0;
   const d = new Date();
-  while (true) {
+  for (let i = 0; i < 365; i++) {
     const dateStr = toLocalDate(d);
     if (completedDates.has(dateStr)) {
       streak++;
@@ -1807,6 +1813,7 @@ function calculateFocusStreak(sessions) {
 function renderFocusSessionInfo(status) {
   const infoEl = document.getElementById('focusSessionInfo');
   const startBtn = document.getElementById('focusStartBtn');
+  if (!infoEl || !startBtn) return;
 
   if (status.active) {
     const remaining = status.remainingSeconds;
@@ -2700,8 +2707,6 @@ document.querySelectorAll('[data-pref]').forEach(el => {
   const evt = el.type === 'checkbox' ? 'change' : (el.tagName === 'SELECT' ? 'change' : 'input');
   el.addEventListener(evt, autoSaveSettings);
 });
-document.getElementById('notificationsEnabledInput').addEventListener('change', updateInterventionWarning);
-document.getElementById('interventionsEnabledInput').addEventListener('change', updateInterventionWarning);
 // 主题自定义：即时预览
 document.getElementById('accentColorInput')?.addEventListener('input', (e) => { applyAccentColor(e.target.value); invalidateChartPalette(); });
 document.getElementById('fontSizeInput')?.addEventListener('change', (e) => { const html = document.documentElement; if (e.target.value !== 'medium') html.setAttribute('data-font-size', e.target.value); else html.removeAttribute('data-font-size'); });
