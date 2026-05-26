@@ -12,10 +12,22 @@ function showConfirm(message) {
     overlay.innerHTML = `<div class="modal-content" style="max-width:340px;text-align:center;"><p id="_confirmMsg" style="margin:0 0 16px;font-size:13px;color:var(--text);"></p><div style="display:flex;gap:8px;justify-content:center;"><button class="action-btn" id="_confirmCancel">取消</button><button class="action-btn primary" id="_confirmOk">确定</button></div></div>`;
     overlay.querySelector('#_confirmMsg').textContent = message;
     document.body.appendChild(overlay);
-    overlay.querySelector('#_confirmCancel').addEventListener('click', () => { overlay.remove(); resolve(false); });
-    overlay.querySelector('#_confirmOk').addEventListener('click', () => { overlay.remove(); resolve(true); });
-    overlay.addEventListener('click', (e) => { if (e.target === overlay) { overlay.remove(); resolve(false); } });
-    overlay.querySelector('#_confirmOk').focus();
+    const cancelBtn = overlay.querySelector('#_confirmCancel');
+    const okBtn = overlay.querySelector('#_confirmOk');
+    const cleanup = (val) => { overlay.remove(); resolve(val); };
+    cancelBtn.addEventListener('click', () => cleanup(false));
+    okBtn.addEventListener('click', () => cleanup(true));
+    overlay.addEventListener('click', (e) => { if (e.target === overlay) cleanup(false); });
+    overlay.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') cleanup(false);
+      if (e.key === 'Tab') {
+        const focusable = [cancelBtn, okBtn];
+        const idx = focusable.indexOf(document.activeElement);
+        e.preventDefault();
+        focusable[(idx + (e.shiftKey ? -1 : 1) + focusable.length) % focusable.length].focus();
+      }
+    });
+    okBtn.focus();
   });
 }
 
@@ -38,6 +50,8 @@ function notifyPopup(type, message, duration = 3000) {
   if (!toast) {
     toast = document.createElement('div');
     toast.id = 'popupToast';
+    toast.setAttribute('role', 'status');
+    toast.setAttribute('aria-live', 'polite');
     toast.style.cssText = 'position:fixed;top:8px;left:50%;transform:translateX(-50%);z-index:9999;padding:8px 16px;border-radius:8px;font-size:12px;font-weight:500;opacity:0;transition:opacity 0.2s;pointer-events:none;max-width:90%;text-align:center;';
     document.body.appendChild(toast);
   }
@@ -253,7 +267,10 @@ function startLoadingRotation() {
 function stopLoadingRotation() { clearInterval(_loadingMsgTimer); _loadingMsgTimer = null; }
 
 // 弹窗数据加载管线：读取 storage → 分类处理 → 渲染统计/图表/排行 → 加载目标和习惯评分
+let _loadDataRunning = false;
 async function loadData() {
+  if (_loadDataRunning) return;
+  _loadDataRunning = true;
   const loading = document.getElementById('loading');
   const content = document.getElementById('content');
   const emptyState = document.getElementById('emptyState');
@@ -367,6 +384,8 @@ async function loadData() {
       hint = '请求超时，请稍后重试';
     }
     if (p) p.textContent = `加载出错：${hint}`;
+  } finally {
+    _loadDataRunning = false;
   }
 }
 
@@ -385,7 +404,7 @@ async function cleanOldData() {
     } else {
       await chrome.storage.local.set({ browsingData: filtered });
       btn.textContent = `已清理 ${removed} 条`;
-      loadData();
+      await loadData();
     }
   } catch (e) {
     btn.textContent = '清理失败';
@@ -533,10 +552,14 @@ function showDomainContextMenu(event, domain, currentCategory) {
   _contextMenuEl = menu;
   const menuItems = menu.querySelectorAll('[role="menuitem"]');
   if (menuItems.length) menuItems[0].focus();
-  const closeHandler = (e) => { if (!menu.contains(e.target)) { hideContextMenu(); document.removeEventListener('click', closeHandler); } };
-  setTimeout(() => document.addEventListener('click', closeHandler), 0);
+  _contextMenuCloseHandler = (e) => { if (!menu.contains(e.target)) hideContextMenu(); };
+  setTimeout(() => document.addEventListener('click', _contextMenuCloseHandler), 0);
 }
-function hideContextMenu() { if (_contextMenuEl) { _contextMenuEl.remove(); _contextMenuEl = null; } }
+let _contextMenuCloseHandler = null;
+function hideContextMenu() {
+  if (_contextMenuEl) { _contextMenuEl.remove(); _contextMenuEl = null; }
+  if (_contextMenuCloseHandler) { document.removeEventListener('click', _contextMenuCloseHandler); _contextMenuCloseHandler = null; }
+}
 
 function showCategoryPickerPopup(domain, currentCategory) {
   const categories = WebsiteClassifier.CATEGORIES;
@@ -571,7 +594,8 @@ async function applyCategoryOverride(domain, category) {
 
 async function addDomainBlockRule(domain) {
   const { rules: rulesJson = '[]' } = await chrome.storage.local.get('rules');
-  const rules = JSON.parse(rulesJson);
+  let rules;
+  try { rules = JSON.parse(rulesJson); } catch { rules = []; }
   // 检查是否已存在
   if (rules.some(r => r.type === 'domain_block' && r.condition?.domain === domain)) {
     notifyPopup('info', `${domain} 已在阻断规则中`);
@@ -603,7 +627,7 @@ function showNoteInput() {
   const area = document.createElement('div');
   area.id = 'noteInputArea';
   area.style.cssText = 'display:flex;gap:var(--space-2);width:100%;margin-top:var(--space-2);';
-  area.innerHTML = `<input id="noteInput" type="text" placeholder="记录一下此刻的想法..." style="flex:1;padding:6px 10px;font-size:12px;"><button id="noteSaveBtn" style="min-height:30px;padding:4px 12px;font-size:11px;">保存</button>`;
+  area.innerHTML = `<input id="noteInput" type="text" placeholder="记录一下此刻的想法..." aria-label="记录此刻的想法" style="flex:1;padding:6px 10px;font-size:12px;"><button id="noteSaveBtn" style="min-height:44px;padding:6px 14px;font-size:11px;">保存</button>`;
   card.style.flexWrap = 'wrap';
   card.appendChild(area);
   const input = document.getElementById('noteInput');
@@ -1347,7 +1371,11 @@ const GOALS_CACHE_TTL = 30000; // 30 秒
 async function loadGoals() {
   try {
     const { userId } = await chrome.storage.local.get('userId');
-    if (!userId || !dataSync) return;
+    if (!userId || !dataSync) {
+      const container = document.getElementById('goalsContainer');
+      if (container) container.innerHTML = '<p class="empty-line">同步数据后可管理目标</p>';
+      return;
+    }
 
     // 检查缓存
     const now = Date.now();
@@ -1451,7 +1479,7 @@ async function createGoal() {
   if (saveBtn) { saveBtn.disabled = true; saveBtn.textContent = '保存中...'; }
   try {
     const { userId } = await chrome.storage.local.get('userId');
-    if (!userId) {
+    if (!userId || !dataSync) {
       notifyPopup('warning', '请先同步数据');
       return;
     }
@@ -1520,10 +1548,4 @@ async function deleteGoal(goalId) {
   } finally {
     _deletingGoal = false;
   }
-}
-
-
-function showNotification(type, message) {
-  // MV3 popup 无法直接调用 chrome.notifications，委托 background 代发
-  chrome.runtime.sendMessage({ action: 'showNotification', type, message }).catch(() => {});
 }
