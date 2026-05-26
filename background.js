@@ -58,7 +58,8 @@ let _focusSession = {
   durationMinutes: 0,
   endTime: null,
   interruptions: 0,
-  domains: new Set()
+  domains: new Set(),
+  focusTabId: null
 };
 
 // 初始化：加载历史记录 + 创建右键菜单 + 生成认证 token
@@ -288,9 +289,35 @@ async function getSharedContext() {
   }
 }
 
+// 专注模式辅助：判断标签页是否为 focus.html
+async function _isFocusPageTab(tabId) {
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    const focusUrl = chrome.runtime.getURL('focus.html');
+    return tab.url === focusUrl || tab.url?.startsWith(focusUrl + '?');
+  } catch { return false; }
+}
+
+// 从 URL 提取域名（background 内使用，不依赖 shared.js）
+function _extractDomain(url) {
+  try { return new URL(url).hostname.replace(/^www\./, ''); } catch { return ''; }
+}
+
 // 监听标签页激活（用户切换标签）
 chrome.tabs.onActivated.addListener(async (activeInfo) => {
   try {
+    // 专注模式防切页：非 focus.html 标签自动切回
+    if (_focusSession.active && _focusSession.focusTabId) {
+      const isFocusPage = await _isFocusPageTab(activeInfo.tabId);
+      if (!isFocusPage) {
+        const switchedTab = await chrome.tabs.get(activeInfo.tabId).catch(() => null);
+        const domain = switchedTab?.url ? _extractDomain(switchedTab.url) : '';
+        recordFocusInterruption(domain);
+        await chrome.tabs.update(_focusSession.focusTabId, { active: true }).catch(() => {});
+        await showNotification('warning', '专注中！已切回倒计时页面');
+        return;
+      }
+    }
     const ctx = await getSharedContext();
     await saveTabDuration(ctx);
     const tab = await chrome.tabs.get(activeInfo.tabId);
@@ -326,6 +353,17 @@ chrome.windows.onFocusChanged.addListener(async (windowId) => {
     } else {
       const [tab] = await chrome.tabs.query({ active: true, windowId });
       if (tab) {
+        // 专注模式防切页
+        if (_focusSession.active && _focusSession.focusTabId) {
+          const isFocusPage = await _isFocusPageTab(tab.id);
+          if (!isFocusPage) {
+            const domain = tab.url ? _extractDomain(tab.url) : '';
+            recordFocusInterruption(domain);
+            await chrome.tabs.update(_focusSession.focusTabId, { active: true }).catch(() => {});
+            await showNotification('warning', '专注中！已切回倒计时页面');
+            return;
+          }
+        }
         const ctx = await getSharedContext();
         startTrackingTab(tab);
         await checkTabIntervention(tab, ctx);
@@ -546,9 +584,20 @@ async function collectHistoryData() {
 chrome.alarms.create('cleanOldData', { periodInMinutes: 60 });
 
 // 恢复专注会话状态（service worker 重启后）
-chrome.storage.local.get('_activeFocusSession').then(({ _activeFocusSession: s }) => {
+chrome.storage.local.get('_activeFocusSession').then(async ({ _activeFocusSession: s }) => {
   if (s && s.active && s.endTime > Date.now()) {
     _focusSession = { ...s, domains: new Set(s.domains || []) };
+    // 验证 focusTabId 是否仍然有效
+    if (s.focusTabId) {
+      try {
+        await chrome.tabs.get(s.focusTabId);
+      } catch {
+        // 标签页已关闭，结束专注会话（视为中断）
+        log('专注标签页已关闭，结束专注会话');
+        await endFocusSession(false);
+        return;
+      }
+    }
     chrome.action.setBadgeText({ text: 'F' });
     chrome.action.setBadgeBackgroundColor({ color: '#6366f1' });
     log('已恢复专注会话状态');
@@ -587,13 +636,14 @@ function _persistFocusSession() {
   chrome.storage.local.set({ _activeFocusSession: {
     active: _focusSession.active, startTime: _focusSession.startTime,
     durationMinutes: _focusSession.durationMinutes, endTime: _focusSession.endTime,
-    interruptions: _focusSession.interruptions, domains: Array.from(_focusSession.domains)
+    interruptions: _focusSession.interruptions, domains: Array.from(_focusSession.domains),
+    focusTabId: _focusSession.focusTabId
   }});
 }
 
-function startFocusSession(durationMinutes) {
+async function startFocusSession(durationMinutes) {
   if (_focusSession.active) {
-    endFocusSession(false).catch(e => console.warn('结束旧专注会话失败:', e));
+    await endFocusSession(false).catch(e => console.warn('结束旧专注会话失败:', e));
   }
   const now = Date.now();
   _focusSession = {
@@ -602,8 +652,16 @@ function startFocusSession(durationMinutes) {
     durationMinutes,
     endTime: now + durationMinutes * 60 * 1000,
     interruptions: 0,
-    domains: new Set()
+    domains: new Set(),
+    focusTabId: null
   };
+  // 创建专注倒计时标签页
+  try {
+    const focusTab = await chrome.tabs.create({ url: chrome.runtime.getURL('focus.html'), active: true });
+    _focusSession.focusTabId = focusTab.id;
+  } catch (e) {
+    console.warn('创建专注标签页失败:', e);
+  }
   // 持久化专注会话状态，防止 service worker 重启丢失
   _persistFocusSession();
   chrome.alarms.create('_focusSessionEnd', { delayInMinutes: durationMinutes });
@@ -617,6 +675,7 @@ async function endFocusSession(completed = true) {
   const now = Date.now();
   const startTime = _focusSession.startTime || now;
   const actualDuration = Math.floor((now - startTime) / 1000);
+  const focusTabId = _focusSession.focusTabId;
 
   const session = {
     startTime,
@@ -633,10 +692,16 @@ async function endFocusSession(completed = true) {
   focusSessions.push(session);
   await chrome.storage.local.set({ focusSessions });
 
-  _focusSession = { active: false, startTime: null, durationMinutes: 0, endTime: null, interruptions: 0, domains: new Set() };
+  _focusSession = { active: false, startTime: null, durationMinutes: 0, endTime: null, interruptions: 0, domains: new Set(), focusTabId: null };
   chrome.storage.local.remove('_activeFocusSession');
   chrome.alarms.clear('_focusSessionEnd');
   chrome.action.setBadgeText({ text: '' });
+
+  // 关闭专注倒计时标签页
+  if (focusTabId) {
+    chrome.tabs.remove(focusTabId).catch(() => {});
+  }
+
   log(`专注会话结束：${completed ? '完成' : '中断'}，实际 ${actualDuration} 秒`);
 }
 
@@ -648,7 +713,8 @@ function getFocusStatus() {
     durationMinutes: _focusSession.durationMinutes,
     endTime: _focusSession.endTime,
     remainingSeconds: Math.max(0, Math.floor((_focusSession.endTime - Date.now()) / 1000)),
-    interruptions: _focusSession.interruptions
+    interruptions: _focusSession.interruptions,
+    focusTabId: _focusSession.focusTabId
   };
 }
 
@@ -1088,8 +1154,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       .catch(e => sendResponse({ ok: false, error: e.message }));
     return true;
   } else if (msg.action === 'startFocus') {
-    startFocusSession(msg.durationMinutes);
-    sendResponse({ ok: true, status: getFocusStatus() });
+    startFocusSession(msg.durationMinutes).then(() => {
+      sendResponse({ ok: true, status: getFocusStatus() });
+    }).catch(e => sendResponse({ ok: false, error: e.message }));
+    return true;
   } else if (msg.action === 'stopFocus') {
     endFocusSession(false).then(() => {
       sendResponse({ ok: true, status: getFocusStatus() });

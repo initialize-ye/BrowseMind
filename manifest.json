@@ -35,7 +35,7 @@
   },
   "web_accessible_resources": [
     {
-      "resources": ["chart.min.js", "icons/*", "blocked.html"],
+      "resources": ["chart.min.js", "icons/*", "blocked.html", "focus.html"],
       "matches": ["<all_urls>"]
     }
   ],

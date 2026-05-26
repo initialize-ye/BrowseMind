@@ -94,7 +94,6 @@ document.getElementById('focusCustomBtn').addEventListener('click', () => {
   closeFocusModal();
   startFocusFromPopup(m);
 });
-document.getElementById('focusStopBtn').addEventListener('click', stopFocusFromPopup);
 
 // 记录搜索
 let _recordSearchTimer = null;
@@ -150,7 +149,7 @@ function closeFocusModal() {
 
 async function startFocusFromPopup(minutes) {
   const res = await new Promise(resolve => {
-    const timer = setTimeout(() => resolve(null), 2000);
+    const timer = setTimeout(() => resolve(null), 5000);
     chrome.runtime.sendMessage({ action: 'startFocus', durationMinutes: minutes }, res => {
       clearTimeout(timer);
       if (chrome.runtime.lastError) { console.warn('sendMessage:', chrome.runtime.lastError.message); resolve(null); return; }
@@ -158,19 +157,6 @@ async function startFocusFromPopup(minutes) {
     });
   });
   if (!res) notifyPopup('warning', '无法启动专注会话，后台服务可能未响应');
-  loadFocusStatus();
-}
-
-async function stopFocusFromPopup() {
-  const res = await new Promise(resolve => {
-    const timer = setTimeout(() => resolve(null), 2000);
-    chrome.runtime.sendMessage({ action: 'stopFocus' }, res => {
-      clearTimeout(timer);
-      if (chrome.runtime.lastError) { console.warn('sendMessage:', chrome.runtime.lastError.message); resolve(null); return; }
-      resolve(res);
-    });
-  });
-  if (!res) notifyPopup('warning', '无法停止专注会话，后台服务可能未响应');
   loadFocusStatus();
 }
 
@@ -188,7 +174,6 @@ async function loadFocusStatus() {
   } catch {}
   const bar = document.getElementById('focusStatusBar');
   const text = document.getElementById('focusStatusText');
-  const stopBtn = document.getElementById('focusStopBtn');
   const focusBtn = document.getElementById('focusBtn');
 
   if (status.active) {
@@ -196,7 +181,17 @@ async function loadFocusStatus() {
     const remaining = status.remainingSeconds;
     const min = Math.floor(remaining / 60);
     const sec = remaining % 60;
-    text.textContent = `专注中 ${min}:${String(sec).padStart(2, '0')} · 打断 ${status.interruptions} 次`;
+    const remainingText = `${min}:${String(sec).padStart(2, '0')}`;
+    text.innerHTML = `<a href="#" id="focusViewLink" style="color:var(--accent);text-decoration:underline;cursor:pointer;">专注中 ${remainingText} · 打断 ${status.interruptions} 次 · 查看倒计时</a>`;
+    const link = document.getElementById('focusViewLink');
+    if (link) {
+      link.addEventListener('click', (e) => {
+        e.preventDefault();
+        if (status.focusTabId) {
+          chrome.tabs.update(status.focusTabId, { active: true });
+        }
+      });
+    }
     focusBtn.disabled = true;
     clearTimeout(_popupFocusTimer);
     _popupFocusTimer = setTimeout(loadFocusStatus, 1000);

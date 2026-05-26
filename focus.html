@@ -1,0 +1,301 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>专注模式 - BrowseMind</title>
+<link rel="stylesheet" href="shared.css">
+<style>
+  body {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 100vh;
+    margin: 0;
+    background: var(--bg);
+    font-family: system-ui, -apple-system, sans-serif;
+    color: var(--text);
+    user-select: none;
+  }
+
+  .focus-card {
+    max-width: 420px;
+    width: 90%;
+    text-align: center;
+  }
+
+  .focus-label {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--muted);
+    letter-spacing: 0.04em;
+    margin-bottom: var(--space-3);
+  }
+
+  .focus-timer {
+    font-size: clamp(4rem, 12vw, 7rem);
+    font-weight: 800;
+    font-variant-numeric: tabular-nums;
+    color: var(--accent);
+    line-height: 1;
+    margin-bottom: var(--space-4);
+    letter-spacing: -0.03em;
+  }
+
+  .focus-progress-track {
+    height: 6px;
+    border-radius: 999px;
+    background: var(--surface-2);
+    margin-bottom: var(--space-6);
+    overflow: hidden;
+  }
+
+  .focus-progress-fill {
+    height: 100%;
+    border-radius: inherit;
+    background: var(--accent);
+    transition: width 1s linear;
+    will-change: width;
+  }
+
+  .focus-stats {
+    display: flex;
+    justify-content: center;
+    gap: var(--space-6);
+    margin-bottom: var(--space-7);
+  }
+
+  .focus-stat {
+    text-align: center;
+  }
+
+  .focus-stat-value {
+    font-size: 1.5rem;
+    font-weight: 700;
+    color: var(--text);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .focus-stat-label {
+    font-size: 11px;
+    color: var(--muted);
+    margin-top: 2px;
+  }
+
+  .focus-actions {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: var(--space-3);
+  }
+
+  .focus-stop-btn {
+    min-width: 200px;
+    background: var(--red-soft);
+    color: var(--red);
+    font-size: 14px;
+    padding: 12px 32px;
+  }
+
+  .focus-stop-btn:hover {
+    background: color-mix(in oklch, var(--red) 20%, var(--surface));
+  }
+
+  .focus-hint {
+    font-size: 11px;
+    color: var(--muted);
+  }
+
+  /* Completed state */
+  .focus-completed .focus-timer {
+    color: var(--green);
+  }
+
+  .focus-completed .focus-progress-fill {
+    background: var(--green);
+  }
+
+  .focus-completed-icon {
+    font-size: 64px;
+    margin-bottom: var(--space-3);
+  }
+
+  .focus-completed-msg {
+    font-size: 1.25rem;
+    font-weight: 700;
+    color: var(--green);
+    margin-bottom: var(--space-2);
+  }
+
+  .focus-completed-detail {
+    font-size: 13px;
+    color: var(--muted);
+    margin-bottom: var(--space-6);
+  }
+
+  /* Interruption flash */
+  @keyframes interruptFlash {
+    0%, 100% { background: var(--bg); }
+    50% { background: var(--red-soft); }
+  }
+
+  body.flash {
+    animation: interruptFlash 0.6s ease-out;
+  }
+</style>
+</head>
+<body>
+  <div class="focus-card" id="focusActive">
+    <div class="focus-label">专注模式</div>
+    <div class="focus-timer" id="timerDisplay" aria-live="polite" aria-atomic="true">--:--</div>
+    <div class="focus-progress-track">
+      <div class="focus-progress-fill" id="progressFill" style="width: 0%"></div>
+    </div>
+    <div class="focus-stats">
+      <div class="focus-stat">
+        <div class="focus-stat-value" id="elapsedDisplay">0:00</div>
+        <div class="focus-stat-label">已用时长</div>
+      </div>
+      <div class="focus-stat">
+        <div class="focus-stat-value" id="interruptionsDisplay">0</div>
+        <div class="focus-stat-label">打断次数</div>
+      </div>
+      <div class="focus-stat">
+        <div class="focus-stat-value" id="plannedDisplay">--</div>
+        <div class="focus-stat-label">计划时长</div>
+      </div>
+    </div>
+    <div class="focus-actions">
+      <button class="focus-stop-btn" id="stopBtn">停止专注</button>
+      <span class="focus-hint">专注期间切换标签页将自动切回</span>
+    </div>
+  </div>
+
+  <div class="focus-card" id="focusCompleted" style="display:none">
+    <div class="focus-completed-icon" role="img" aria-label="专注完成">&#127942;</div>
+    <div class="focus-completed-msg">专注完成！</div>
+    <div class="focus-completed-detail" id="completedDetail"></div>
+    <button class="ghost" id="closeBtn" style="min-width:160px;">关闭</button>
+  </div>
+
+<script>
+  let _pollTimer = null;
+  let _totalSeconds = 0;
+  let _stopConfirming = false;
+  let _stopTimeout = null;
+
+  function formatTime(totalSec) {
+    const m = Math.floor(totalSec / 60);
+    const s = totalSec % 60;
+    return m + ':' + String(s).padStart(2, '0');
+  }
+
+  function updateDisplay(status) {
+    if (!status || !status.active) {
+      // Session ended externally (alarm fired)
+      clearInterval(_pollTimer);
+      _pollTimer = null;
+      showCompleted(status);
+      return;
+    }
+
+    const remaining = Math.max(0, status.remainingSeconds || 0);
+    const planned = (status.durationMinutes || 0) * 60;
+    const elapsed = Math.max(0, planned - remaining);
+
+    if (!_totalSeconds) _totalSeconds = planned;
+
+    document.getElementById('timerDisplay').textContent = formatTime(remaining);
+    document.getElementById('elapsedDisplay').textContent = formatTime(elapsed);
+    document.getElementById('interruptionsDisplay').textContent = status.interruptions || 0;
+    document.getElementById('plannedDisplay').textContent = formatTime(planned);
+
+    const pct = planned > 0 ? Math.min(100, (elapsed / planned) * 100) : 0;
+    document.getElementById('progressFill').style.width = pct + '%';
+
+    // Update page title with countdown
+    document.title = formatTime(remaining) + ' - 专注模式';
+
+    if (remaining <= 0) {
+      clearInterval(_pollTimer);
+      _pollTimer = null;
+      showCompleted(status);
+    }
+  }
+
+  function showCompleted(status) {
+    document.getElementById('focusActive').style.display = 'none';
+    const completed = document.getElementById('focusCompleted');
+    completed.style.display = 'block';
+    completed.classList.add('focus-completed');
+
+    const interruptions = status?.interruptions || 0;
+    const planned = _totalSeconds || (status?.durationMinutes || 0) * 60;
+    const detail = interruptions > 0
+      ? `专注 ${formatTime(planned)}，被打断 ${interruptions} 次`
+      : `专注 ${formatTime(planned)}，全程无打断`;
+    document.getElementById('completedDetail').textContent = detail;
+    document.title = '专注完成 - BrowseMind';
+
+    // Auto-close after 3 seconds
+    setTimeout(() => { window.close(); }, 3000);
+  }
+
+  function pollStatus() {
+    chrome.runtime.sendMessage({ action: 'focusStatus' }, (res) => {
+      if (chrome.runtime.lastError || !res?.ok) return;
+      updateDisplay(res.status);
+    });
+  }
+
+  // Listen for interruption events via storage changes
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area === 'local' && changes._activeFocusSession) {
+      const s = changes._activeFocusSession.newValue;
+      if (s) {
+        document.getElementById('interruptionsDisplay').textContent = s.interruptions || 0;
+        // Flash background on interruption
+        document.body.classList.add('flash');
+        setTimeout(() => document.body.classList.remove('flash'), 600);
+      }
+    }
+  });
+
+  // Stop button with double-click confirmation
+  document.getElementById('stopBtn').addEventListener('click', () => {
+    if (!_stopConfirming) {
+      _stopConfirming = true;
+      const btn = document.getElementById('stopBtn');
+      btn.textContent = '确认停止？';
+      btn.style.background = 'color-mix(in oklch, var(--red) 30%, var(--surface))';
+      _stopTimeout = setTimeout(() => {
+        _stopConfirming = false;
+        btn.textContent = '停止专注';
+        btn.style.background = '';
+      }, 3000);
+      return;
+    }
+
+    clearTimeout(_stopTimeout);
+    chrome.runtime.sendMessage({ action: 'stopFocus' }, (res) => {
+      if (chrome.runtime.lastError || !res?.ok) return;
+      clearInterval(_pollTimer);
+      _pollTimer = null;
+      showCompleted(res.status);
+    });
+  });
+
+  document.getElementById('closeBtn').addEventListener('click', () => { window.close(); });
+
+  // Start polling
+  pollStatus();
+  _pollTimer = setInterval(pollStatus, 1000);
+
+  // Cleanup
+  window.addEventListener('beforeunload', () => {
+    if (_pollTimer) clearInterval(_pollTimer);
+    if (_stopTimeout) clearTimeout(_stopTimeout);
+  });
+</script>
+</body>
+</html>
