@@ -394,8 +394,8 @@ async function saveTabDuration(ctx) {
   const category = classifier.classify(domain || '', _activeTab.title || '', _activeTab.url);
 
   const record = {
-    url: _activeTab.url,
-    title: _activeTab.title,
+    url: (_activeTab.url || '').slice(0, 2048),
+    title: (_activeTab.title || '').slice(0, 2000),
     domain: domain,
     category: category,
     visitTime: _activeTab.startTime,
@@ -571,7 +571,7 @@ chrome.storage.local.get('_activeTab').then(async ({ _activeTab: t }) => {
       try { domain = WebsiteClassifier.normalizeDomain(new URL(t.url).hostname); } catch {}
       const category = classifier.classify(domain || '', t.title || '', t.url);
       await addBrowsingRecord({
-        url: t.url, title: t.title, domain, category,
+        url: (t.url || '').slice(0, 2048), title: (t.title || '').slice(0, 2000), domain, category,
         visitTime: t.startTime, duration, date: _toLocalDate(t.startTime)
       });
     }

@@ -2,7 +2,7 @@
 BrowseMind 后端服务 - Pydantic 模型
 """
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from typing import List, Optional
 from datetime import datetime
 
@@ -16,6 +16,34 @@ class BrowsingRecordCreate(BaseModel):
     visit_time: int = Field(..., description="时间戳（毫秒）")
     duration: int = Field(0, ge=0, description="停留时长（秒）")
     date: str = Field(..., pattern=r"^\d{4}-\d{2}-\d{2}$")
+
+    @field_validator('url', mode='before')
+    @classmethod
+    def truncate_url(cls, v):
+        if isinstance(v, str):
+            return v[:2048]
+        return v
+
+    @field_validator('title', mode='before')
+    @classmethod
+    def truncate_title(cls, v):
+        if isinstance(v, str):
+            return v[:2000]
+        return v
+
+    @field_validator('domain', mode='before')
+    @classmethod
+    def truncate_domain(cls, v):
+        if isinstance(v, str):
+            return v[:253]
+        return v
+
+    @field_validator('category', mode='before')
+    @classmethod
+    def truncate_category(cls, v):
+        if isinstance(v, str):
+            return v[:50]
+        return v
 
 
 class BrowsingRecordBatch(BaseModel):
