@@ -125,10 +125,14 @@
       background: var(--surface-2);
     }
     .chart-tab {
-      all: unset;
+      appearance: none;
+      border: none;
+      margin: 0;
       cursor: pointer;
-      padding: 6px 10px;
+      padding: 10px 14px;
+      min-height: 44px;
       border-radius: var(--radius-sm);
+      font-family: inherit;
       font-size: 11px;
       font-weight: 600;
       color: var(--muted);
@@ -380,7 +384,7 @@
   <div class="container">
     <header>
       <h1><span class="brand-mark"><svg viewBox="0 0 22 22" fill="none"><rect x="1" y="1" width="20" height="20" rx="4" fill="var(--accent)"/><g transform="translate(3.5,3) scale(0.62)" stroke="oklch(100% 0 0)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"><path d="M12 2a7 7 0 00-4.6 1.7A5.5 5.5 0 003 9a5.5 5.5 0 002.2 4.5A4.5 4.5 0 009.5 18h1a.5.5 0 00.5-.5V16a2 2 0 012-2h0a2 2 0 012 2v1.5a.5.5 0 00.5.5h1a4.5 4.5 0 004.3-4.5A5.5 5.5 0 0021 9a5.5 5.5 0 00-4.4-5.3A7 7 0 0012 2z"/><path d="M9 13v-1a3 3 0 016 0v1"/></g></svg></span>BrowseMind</h1>
-      <p class="subtitle">浏览行为分析 <span id="connStatus" style="display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--muted);vertical-align:middle;margin-left:4px;" title="检查连接中..."></span></p>
+      <p class="subtitle">浏览行为分析 <span id="connStatus" role="status" aria-label="连接状态：检查中" style="display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--muted);vertical-align:middle;margin-left:4px;" title="检查连接中..."></span></p>
     </header>
 
     <div id="currentSiteBar" style="display:none;padding:8px 12px;margin-bottom:8px;background:var(--surface);border:1px solid var(--line);border-radius:var(--radius-sm);font-size:12px;justify-content:space-between;align-items:center;box-shadow:var(--shadow);">
@@ -423,14 +427,14 @@
       <div class="chart-card">
         <div class="chart-card-header">
           <span>可视化分析</span>
-          <div class="chart-tabs">
-            <button class="chart-tab active" data-chart="pie">占比</button>
-            <button class="chart-tab" data-chart="bar">时段</button>
-            <button class="chart-tab" data-chart="line">趋势</button>
+          <div class="chart-tabs" role="tablist" aria-label="图表类型">
+            <button class="chart-tab active" role="tab" aria-selected="true" data-chart="pie">占比</button>
+            <button class="chart-tab" role="tab" aria-selected="false" data-chart="bar">时段</button>
+            <button class="chart-tab" role="tab" aria-selected="false" data-chart="line">趋势</button>
           </div>
         </div>
         <div class="chart-container">
-          <canvas id="mainChart"></canvas>
+          <canvas id="mainChart" role="img" aria-label="分类占比图表"></canvas>
         </div>
       </div>
 
@@ -497,7 +501,7 @@
           <span class="section-title">专注曲线</span>
         </div>
         <div class="chart-container" style="height: 140px; margin-bottom: 8px;">
-          <canvas id="attentionChart"></canvas>
+          <canvas id="attentionChart" role="img" aria-label="专注曲线图表"></canvas>
         </div>
         <div id="attentionStats" aria-live="polite">
           <p class="empty-line">同步后自动更新</p>

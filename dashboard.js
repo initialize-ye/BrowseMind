@@ -41,6 +41,29 @@ let domainFilterTimer = null;
 // 侧边栏标签页 ID 列表（与 HTML data-sidebar-tab 属性对应）
 const SIDEBAR_TABS = ['dashboard', 'insights', 'actions', 'rules', 'settings'];
 
+// Modal focus trap
+let _modalKeyHandler = null;
+function setupModalFocusTrap(modal, closeFn) {
+  if (typeof modal === 'string') modal = document.getElementById(modal);
+  if (!modal) return;
+  modal._returnFocus = document.activeElement;
+  if (_modalKeyHandler) document.removeEventListener('keydown', _modalKeyHandler);
+  function onKey(e) {
+    if (e.key === 'Escape') { closeFn(); return; }
+    if (e.key === 'Tab') {
+      const focusable = modal.querySelectorAll('button:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])');
+      if (!focusable.length) return;
+      const first = focusable[0], last = focusable[focusable.length - 1];
+      if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+      else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+    }
+  }
+  _modalKeyHandler = onKey;
+  document.addEventListener('keydown', onKey);
+  const firstBtn = modal.querySelector('button, input, select, [tabindex]');
+  if (firstBtn) setTimeout(() => firstBtn.focus(), 50);
+}
+
 // formatDuration() is defined in dataSync.js (shared with popup)
 function log(message) {
   const box = document.getElementById('logBox');
@@ -603,10 +626,8 @@ function showDomainDetail(domain) {
   recordsDiv.innerHTML = records.slice(-20).reverse().map(r => `<div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--line);font-size:12px;"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0;">${escapeHtml(r.title || r.url || '')}</span><span style="color:var(--muted);white-space:nowrap;margin-left:8px;">${formatDuration(r.duration || 0)}</span></div>`).join('');
 
   modal.style.display = 'flex';
-  // Escape 关闭 + 点击关闭时清理监听器
-  const onKey = (e) => { if (e.key === 'Escape') { modal.style.display = 'none'; document.removeEventListener('keydown', onKey); } };
-  document.addEventListener('keydown', onKey);
-  modal._escHandler = onKey;
+  const closeDomainModal = () => { modal.style.display = 'none'; if (modal._returnFocus) modal._returnFocus.focus(); };
+  setupModalFocusTrap(modal, closeDomainModal);
 }
 
 function renderDomainTrendChart(history) {
@@ -753,7 +774,7 @@ let _dashboardChartSwitcherBound = false;
 function switchDashboardChart(chartType) {
   _dashboardActiveChart = chartType;
   const tabs = document.querySelectorAll('#dashboardChartTabs .chart-tab');
-  tabs.forEach(t => t.classList.toggle('active', t.dataset.chart === chartType));
+  tabs.forEach(t => { const isActive = t.dataset.chart === chartType; t.classList.toggle('active', isActive); t.setAttribute('aria-selected', isActive ? 'true' : 'false'); });
   const desc = document.getElementById('trendChartDesc');
   const titles = { trend: ['趋势', '时长与访问次数'], radar: ['雷达', '本周 vs 上周分类对比'], sunburst: ['层级', '分类 → 域名分布'], scatter: ['散点', '访问时间 vs 停留时长'], stackedArea: ['面积', '7 天分类趋势'], treemap: ['域名图', '按停留时长排序'] };
   const [title, descText] = titles[chartType] || titles.trend;
@@ -2321,6 +2342,7 @@ function openRuleEditor(existingRule) {
   const action = rule.action || {};
 
   editor.style.display = 'block';
+  setupModalFocusTrap(editor, () => { editor.style.display = 'none'; if (editor._returnFocus) editor._returnFocus.focus(); });
   editor.innerHTML = `
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:var(--space-3);">
       <strong>${isNew ? '新建规则' : '编辑规则'}</strong>
@@ -2774,7 +2796,7 @@ document.getElementById('timelineViewTabs')?.addEventListener('click', (e) => {
   const btn = e.target.closest('[data-timeline-view]');
   if (!btn) return;
   _timelineView = btn.dataset.timelineView;
-  document.querySelectorAll('#timelineViewTabs .chart-tab').forEach(t => t.classList.toggle('active', t.dataset.timelineView === _timelineView));
+  document.querySelectorAll('#timelineViewTabs .chart-tab').forEach(t => { const isActive = t.dataset.timelineView === _timelineView; t.classList.toggle('active', isActive); t.setAttribute('aria-selected', isActive ? 'true' : 'false'); });
   _applyTimelineFilter();
 });
 document.getElementById('syncBtn').addEventListener('click', syncNow); document.getElementById('aiBtn').addEventListener('click', runAIAnalysis); document.getElementById('createRuleBtn').addEventListener('click', () => openRuleEditor()); document.getElementById('refreshRulesBtn').addEventListener('click', loadRules); document.getElementById('resetApiBtn').addEventListener('click', resetApiBaseUrl); document.getElementById('testApiBtn').addEventListener('click', testApiConnection); document.getElementById('exportJsonBtn').addEventListener('click', exportJson); document.getElementById('exportCsvBtn').addEventListener('click', exportCsv); document.getElementById('exportCloudBtn').addEventListener('click', exportCloudData); document.getElementById('shareCardBtn').addEventListener('click', generateShareCard); document.getElementById('clearLocalBtn').addEventListener('click', clearLocalData); initImport(); document.getElementById('compareBtn').addEventListener('click', runComparison); document.getElementById('focusStartBtn').addEventListener('click', showFocusDurationPicker); document.getElementById('sidebarToggleBtn').addEventListener('click', toggleSidebar); document.getElementById('reportTypeFilter').addEventListener('change', () => loadReports()); document.getElementById('leaderboardJoinBtn').addEventListener('click', joinLeaderboard); document.getElementById('leaderboardRefreshBtn').addEventListener('click', loadLeaderboard); document.getElementById('leaderboardSort').addEventListener('change', loadLeaderboard);

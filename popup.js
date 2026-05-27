@@ -246,6 +246,7 @@ async function updateConnectionStatus() {
     const connected = await dataSync.checkConnection();
     dot.style.background = connected ? 'var(--green)' : 'var(--red)';
     dot.title = connected ? '已连接后端' : '后端未连接';
+    dot.setAttribute('aria-label', connected ? '连接状态：已连接' : '连接状态：未连接');
     if (aiBtn) {
       aiBtn.disabled = !connected;
       aiBtn.title = connected ? '' : '后端未连接，无法使用 AI 分析';
@@ -253,6 +254,7 @@ async function updateConnectionStatus() {
   } catch {
     dot.style.background = 'var(--red)';
     dot.title = '后端未连接';
+    dot.setAttribute('aria-label', '连接状态：未连接');
     if (aiBtn) { aiBtn.disabled = true; aiBtn.title = '后端未连接，无法使用 AI 分析'; }
   }
 }
@@ -729,9 +731,11 @@ function switchChart(type, activeButton) {
   // 更新按钮状态
   document.querySelectorAll('.chart-tab').forEach(btn => {
     btn.classList.remove('active');
+    btn.setAttribute('aria-selected', 'false');
   });
   if (activeButton) {
     activeButton.classList.add('active');
+    activeButton.setAttribute('aria-selected', 'true');
   }
 
   // 绘制对应图表

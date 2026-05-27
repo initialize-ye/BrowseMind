@@ -144,7 +144,7 @@
     .section-title { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); margin-bottom: var(--space-4); padding-left: 12px; border-left: 3px solid var(--accent); border-radius: 0; }
     .section-title h2 { font-size: 17px; font-weight: 700; letter-spacing: -0.01em; }
     .chart-tabs { display: flex; gap: 2px; padding: 3px; border-radius: var(--radius-sm); background: var(--surface-2); }
-    .chart-tab { all: unset; cursor: pointer; padding: 8px 12px; border-radius: var(--radius-sm); font-family: inherit; font-size: 11px; font-weight: 600; color: var(--muted); background: transparent; transition: background 0.2s var(--ease-out), color 0.2s var(--ease-out); }
+    .chart-tab { appearance: none; border: none; margin: 0; cursor: pointer; padding: 10px 14px; min-height: 44px; border-radius: var(--radius-sm); font-family: inherit; font-size: 11px; font-weight: 600; color: var(--muted); background: transparent; transition: background 0.2s var(--ease-out), color 0.2s var(--ease-out); }
     .chart-tab:hover { color: var(--text); }
     .chart-tab:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--accent-glow); }
     .chart-tab.active { color: var(--accent); background: var(--surface); box-shadow: 0 1px 3px rgba(0,0,0,.06); }
@@ -308,7 +308,7 @@
               <div style="flex:1;min-width:200px;">
                 <div class="section-title"><h2>习惯评分</h2><p>基于学习比例、专注完成率和时间黑洞</p></div>
                 <div id="habitCardContent" style="display:flex;align-items:center;gap:var(--space-5);padding:var(--space-3) 0;"></div>
-                <div style="margin-top:var(--space-3);"><canvas id="habitTrendChart" height="80"></canvas></div>
+                <div style="margin-top:var(--space-3);"><canvas id="habitTrendChart" height="80" role="img" aria-label="习惯趋势图表"></canvas></div>
               </div>
               <div style="flex:2.5;min-width:300px;">
                 <div class="section-title"><h2>活跃热力图</h2><p>过去 26 周的浏览强度</p></div>
@@ -338,18 +338,18 @@
 
           <section class="dashboard-grid">
             <div>
-              <div class="panel"><div class="section-title"><div><h2 id="trendChartTitle">趋势</h2><p id="trendChartDesc">时长与访问次数</p></div><div class="chart-tabs" id="dashboardChartTabs"><button class="chart-tab active" data-chart="trend">趋势</button><button class="chart-tab" data-chart="radar">雷达</button><button class="chart-tab" data-chart="sunburst">层级</button><button class="chart-tab" data-chart="scatter">散点</button><button class="chart-tab" data-chart="stackedArea">面积</button><button class="chart-tab" data-chart="treemap">域名图</button></div></div><div class="chart-box"><canvas id="trendChart"></canvas></div></div>
+              <div class="panel"><div class="section-title"><div><h2 id="trendChartTitle">趋势</h2><p id="trendChartDesc">时长与访问次数</p></div><div class="chart-tabs" id="dashboardChartTabs" role="tablist" aria-label="图表类型"><button class="chart-tab active" role="tab" aria-selected="true" data-chart="trend">趋势</button><button class="chart-tab" role="tab" aria-selected="false" data-chart="radar">雷达</button><button class="chart-tab" role="tab" aria-selected="false" data-chart="sunburst">层级</button><button class="chart-tab" role="tab" aria-selected="false" data-chart="scatter">散点</button><button class="chart-tab" role="tab" aria-selected="false" data-chart="stackedArea">面积</button><button class="chart-tab" role="tab" aria-selected="false" data-chart="treemap">域名图</button></div></div><div class="chart-box"><canvas id="trendChart" role="img" aria-label="趋势图表"></canvas></div></div>
               <div class="panel"><div class="section-title"><div><h2>分类构成</h2><p>按停留时长排序</p></div><select id="categoryFilterInput" aria-label="筛选分类"><option value="all">全部分类</option><option value="learning">学习</option><option value="coding">编程</option><option value="entertainment">娱乐</option><option value="social">社交</option><option value="tools">工具</option><option value="other">仅看其他</option></select></div><div id="categoryList" aria-live="polite"></div></div>
             </div>
             <div>
-              <div class="panel"><div class="section-title"><h2>时间分布</h2><p>按小时统计</p></div><div class="chart-box small"><canvas id="hourlyChart"></canvas></div></div>
+              <div class="panel"><div class="section-title"><h2>时间分布</h2><p>按小时统计</p></div><div class="chart-box small"><canvas id="hourlyChart" role="img" aria-label="时间分布图表"></canvas></div></div>
               <div class="panel"><div class="section-title"><div><h2>高频站点</h2><p>按总停留时长排序</p></div><input id="domainFilterInput" type="search" placeholder="筛选域名" aria-label="筛选域名"></div><div id="domainList" aria-live="polite"></div></div>
             </div>
           </section>
 
           <div class="panel timeline-panel" style="margin-top:var(--space-4)">
-            <div class="section-title" style="justify-content:space-between;"><div><h2>浏览历史</h2><p>按时间排序的浏览记录</p></div><div class="chart-tabs" id="timelineViewTabs"><button class="chart-tab active" data-timeline-view="list">列表</button><button class="chart-tab" data-timeline-view="chart">甘特图</button></div></div>
-            <div id="timelineChartWrap" style="display:none;margin-bottom:var(--space-3);"><canvas id="timelineChart" height="200"></canvas></div>
+            <div class="section-title" style="justify-content:space-between;"><div><h2>浏览历史</h2><p>按时间排序的浏览记录</p></div><div class="chart-tabs" id="timelineViewTabs" role="tablist" aria-label="时间线视图"><button class="chart-tab active" role="tab" aria-selected="true" data-timeline-view="list">列表</button><button class="chart-tab" role="tab" aria-selected="false" data-timeline-view="chart">甘特图</button></div></div>
+            <div id="timelineChartWrap" style="display:none;margin-bottom:var(--space-3);"><canvas id="timelineChart" height="200" role="img" aria-label="浏览时间线图表"></canvas></div>
             <div class="timeline-controls">
               <input id="timelineSearch" type="search" placeholder="搜索域名或标题..." aria-label="搜索浏览记录" maxlength="200">
               <select id="timelineCategory" aria-label="筛选分类">
@@ -376,7 +376,7 @@
             <div class="view-header panel"><div class="view-copy"><h2>行为洞察</h2><p>结合云端高级分析、AI 建议和历史报告，定位时间黑洞与专注时段。</p></div><div class="button-row compact"><button id="refreshInsightsBtn" class="secondary">刷新洞察</button><button id="aiBtn">AI 分析</button></div></div>
             <section class="inline-grid">
               <div class="panel"><div class="section-title"><div><h2>时间黑洞</h2><p>超过阈值的长时间访问</p></div></div><div id="blackholeStats" aria-live="polite"><div class="empty">浏览几个页面后自动分析时间黑洞。</div></div></div>
-              <div class="panel"><div class="section-title"><div><h2>专注曲线</h2><p>按小时估算专注度</p></div></div><div id="attentionStats" aria-live="polite"><div class="empty">积累几小时浏览数据后生成专注曲线。</div></div><div class="chart-box small"><canvas id="attentionChart"></canvas></div></div>
+              <div class="panel"><div class="section-title"><div><h2>专注曲线</h2><p>按小时估算专注度</p></div></div><div id="attentionStats" aria-live="polite"><div class="empty">积累几小时浏览数据后生成专注曲线。</div></div><div class="chart-box small"><canvas id="attentionChart" role="img" aria-label="专注曲线图表"></canvas></div></div>
             </section>
             <section class="panel"><div class="section-title"><div><h2>专注会话</h2><p>番茄钟式专注计时</p></div><div class="button-row compact"><button id="focusStartBtn" class="secondary">开始专注</button></div></div><div id="focusPanel"><div class="insight-cards"><div class="insight-card"><span>今日专注</span><strong id="focusTodayTime">0</strong><small>分钟</small></div><div class="insight-card"><span>连续天数</span><strong id="focusStreak">0</strong><small>天</small></div></div><div id="focusSessionInfo" style="display:none;margin-top:10px;padding:10px;background:var(--accent-soft);border-radius:8px;font-size:12px;"></div><div id="focusHistory" style="margin-top:10px;"></div></div></section>
             <section class="panel"><div class="section-title"><div><h2>效率报告</h2><p>本周 vs 上周效率对比</p></div></div><div id="productivityPanel"><div class="empty">积累几天数据后生成效率报告。</div></div></section>
@@ -426,7 +426,7 @@
       <button class="modal-close" id="closeDomainDetail" aria-label="关闭">&times;</button>
       <h2 id="domainDetailTitle">站点详情</h2>
       <div id="domainDetailStats" style="display:flex;gap:var(--space-4);margin-bottom:var(--space-4);flex-wrap:wrap;"></div>
-      <div style="margin-bottom:var(--space-3);"><canvas id="domainTrendChart" height="120"></canvas></div>
+      <div style="margin-bottom:var(--space-3);"><canvas id="domainTrendChart" height="120" role="img" aria-label="域名趋势图表"></canvas></div>
       <div id="domainDetailRecords" style="max-height:200px;overflow-y:auto;"></div>
     </div>
   </div>
