@@ -156,7 +156,7 @@ async function startFocusFromPopup(minutes) {
       resolve(res);
     });
   });
-  if (!res) notifyPopup('warning', '无法启动专注会话，后台服务可能未响应');
+  if (!res) { notifyPopup('warning', '无法启动专注会话，后台服务可能未响应'); return; }
   loadFocusStatus();
 }
 
@@ -178,20 +178,24 @@ async function loadFocusStatus() {
 
   if (status.active) {
     bar.style.display = 'flex';
-    const remaining = status.remainingSeconds;
+    const remaining = status.remainingSeconds ?? 0;
     const min = Math.floor(remaining / 60);
     const sec = remaining % 60;
     const remainingText = `${min}:${String(sec).padStart(2, '0')}`;
-    text.innerHTML = `<a href="#" id="focusViewLink" style="color:var(--accent);text-decoration:underline;cursor:pointer;">专注中 ${remainingText} · 打断 ${status.interruptions} 次 · 查看倒计时</a>`;
-    const link = document.getElementById('focusViewLink');
-    if (link) {
-      link.addEventListener('click', (e) => {
-        e.preventDefault();
-        if (status.focusTabId) {
-          chrome.tabs.update(status.focusTabId, { active: true });
-        }
-      });
-    }
+    text.textContent = '';
+    const link = document.createElement('a');
+    link.href = '#';
+    link.id = 'focusViewLink';
+    link.style.cssText = 'color:var(--accent);text-decoration:underline;cursor:pointer;';
+    link.textContent = `专注中 ${remainingText} · 打断 ${status.interruptions || 0} 次 · 查看倒计时`;
+    link.addEventListener('click', (e) => {
+      e.preventDefault();
+      if (status.focusTabId) {
+        chrome.tabs.update(status.focusTabId, { active: true }, () => {
+          if (chrome.runtime.lastError) notifyPopup('warning', '专注标签页可能已关闭');
+        });
+      }
+    });
     focusBtn.disabled = true;
     clearTimeout(_popupFocusTimer);
     _popupFocusTimer = setTimeout(loadFocusStatus, 1000);
@@ -1195,7 +1199,7 @@ function setupModalFocusTrap(modalId, closeFn) {
   function onKey(e) {
     if (e.key === 'Escape') { closeFn(); return; }
     if (e.key === 'Tab') {
-      const focusable = modal.querySelectorAll('button:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])');
+      const focusable = modal.querySelectorAll('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])');
       if (!focusable.length) return;
       const first = focusable[0], last = focusable[focusable.length - 1];
       if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }

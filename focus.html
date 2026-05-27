@@ -101,6 +101,15 @@
     background: color-mix(in oklch, var(--red) 20%, var(--surface));
   }
 
+  .focus-stop-btn:active {
+    transform: translateY(0);
+    box-shadow: none;
+  }
+
+  .focus-stop-btn.confirming {
+    background: color-mix(in oklch, var(--red) 30%, var(--surface));
+  }
+
   .focus-hint {
     font-size: 11px;
     color: var(--muted);
@@ -237,8 +246,16 @@
     document.getElementById('completedDetail').textContent = detail;
     document.title = '专注完成 - BrowseMind';
 
-    // Auto-close after 3 seconds
-    setTimeout(() => { window.close(); }, 3000);
+    // Auto-close after 3 seconds (window.close works for popups; tabs need background help)
+    setTimeout(() => {
+      window.close();
+      // Fallback: if still open after 500ms, ask background to close us
+      setTimeout(() => {
+        chrome.tabs.getCurrent(tab => {
+          if (tab) chrome.runtime.sendMessage({ action: 'closeTab', tabId: tab.id });
+        });
+      }, 500);
+    }, 3000);
   }
 
   function pollStatus() {
@@ -249,14 +266,16 @@
   }
 
   // Listen for interruption events via storage changes
+  document.body.addEventListener('animationend', () => document.body.classList.remove('flash'));
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area === 'local' && changes._activeFocusSession) {
       const s = changes._activeFocusSession.newValue;
       if (s) {
         document.getElementById('interruptionsDisplay').textContent = s.interruptions || 0;
-        // Flash background on interruption
+        // Flash background on interruption (remove first to allow re-trigger)
+        document.body.classList.remove('flash');
+        void document.body.offsetWidth; // force reflow
         document.body.classList.add('flash');
-        setTimeout(() => document.body.classList.remove('flash'), 600);
       }
     }
   });
@@ -267,11 +286,11 @@
       _stopConfirming = true;
       const btn = document.getElementById('stopBtn');
       btn.textContent = '确认停止？';
-      btn.style.background = 'color-mix(in oklch, var(--red) 30%, var(--surface))';
+      btn.classList.add('confirming');
       _stopTimeout = setTimeout(() => {
         _stopConfirming = false;
         btn.textContent = '停止专注';
-        btn.style.background = '';
+        btn.classList.remove('confirming');
       }, 3000);
       return;
     }

@@ -139,12 +139,12 @@
       background: transparent;
       transition: background 0.2s var(--ease-out), color 0.2s var(--ease-out);
     }
-    .chart-tab:hover { color: var(--text); }
+    .chart-tab:hover { color: var(--text); background: oklch(0% 0 0 / 0.04); }
     .chart-tab:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--accent-glow); }
     .chart-tab.active {
       color: var(--accent);
       background: var(--surface);
-      box-shadow: 0 1px 3px rgba(0,0,0,.06);
+      box-shadow: var(--shadow);
     }
     .chart-container {
       position: relative;

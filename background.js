@@ -1165,6 +1165,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   } else if (msg.action === 'focusStatus') {
     sendResponse({ ok: true, status: getFocusStatus() });
+  } else if (msg.action === 'closeTab') {
+    chrome.tabs.remove(msg.tabId).catch(() => {});
+    sendResponse({ ok: true });
   } else {
     sendResponse({ ok: false, error: 'Unknown action: ' + msg.action });
   }
