@@ -1,11 +1,17 @@
 // BrowseMind 数据同步模块 - 与后端服务通信
 
-import { _toLocalDate } from './dataProcessor.js';
+import { _toLocalDate, WebsiteClassifier } from './dataProcessor.js';
 
 const _syncLog = (...args) => { if (typeof DEBUG !== 'undefined' && DEBUG) console.log('[DataSync]', ...args); };
 
-const DEFAULT_API_BASE_URL = 'http://119.29.55.112:8000';
-const DEFAULT_PREFERENCES = {
+// 后端 API 默认地址。
+// 自用部署：指向你自己的后端服务器。
+// ⚠️ 安全提示：明文 HTTP 传输意味着浏览记录在网络链路（公共 WiFi、运营商）上可被窃听。
+// 若要更安全，可给后端配 HTTPS 域名（反向代理 + 证书），然后把这里改成 https://你的域名。
+// 用户仍可在仪表盘「插件设置 → 后端 API 地址」中覆盖（chrome.storage.local.apiBaseUrl）。
+export const DEFAULT_API_BASE_URL = 'http://119.29.55.112:8000';
+
+export const DEFAULT_PREFERENCES = {
   apiBaseUrl: DEFAULT_API_BASE_URL,
   autoSyncEnabled: true,
   autoSyncDebounceMs: 15000,
@@ -20,6 +26,7 @@ const DEFAULT_PREFERENCES = {
   quietHoursStart: '',
   quietHoursEnd: '',
   focusDurations: '25,45,60',
+  focusLockEnabled: true,
   dailySummaryEnabled: false,
   dailySummaryHour: 21,
   // 规则引擎
@@ -37,12 +44,36 @@ const DEFAULT_PREFERENCES = {
 // 模块级缓存：避免每次调用都重新计算 Object.keys
 const ALL_PREF_KEYS = Object.keys(DEFAULT_PREFERENCES);
 
+/**
+ * 规范化后端 API 地址：去空白、去掉末尾斜杠。
+ * 空值回退到默认地址（保持 chrome.storage.local.apiBaseUrl 可覆盖的机制）。
+ * @param {string} raw
+ * @returns {string}
+ */
+export function normalizeApiBaseUrl(raw) {
+  const trimmed = (raw == null ? '' : String(raw)).trim();
+  if (!trimmed) return DEFAULT_API_BASE_URL;
+  return trimmed.replace(/\/+$/, '');
+}
+
+/**
+ * 判断 API 地址是否使用了不安全的明文 HTTP（非 localhost）。
+ * 用于在设置界面给出合规提示，不阻止本地开发调试。
+ * @param {string} url
+ * @returns {boolean}
+ */
+export function isInsecureApiBaseUrl(url) {
+  const value = normalizeApiBaseUrl(url);
+  if (!/^http:\/\//i.test(value)) return false;
+  return !/^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(:|\/|$)/i.test(value);
+}
+
 // 统一获取偏好设置（供 popup/dashboard/background 共用）
 export async function getPreferences() {
   const stored = await chrome.storage.local.get(ALL_PREF_KEYS);
   const defaults = DEFAULT_PREFERENCES;
   return {
-    apiBaseUrl: (stored.apiBaseUrl != null && stored.apiBaseUrl !== '') ? stored.apiBaseUrl : defaults.apiBaseUrl,
+    apiBaseUrl: (stored.apiBaseUrl != null && stored.apiBaseUrl !== '') ? normalizeApiBaseUrl(stored.apiBaseUrl) : defaults.apiBaseUrl,
     autoSyncEnabled: stored.autoSyncEnabled === true || stored.autoSyncEnabled === 'true',
     autoSyncDebounceMs: stored.autoSyncDebounceMs != null ? Number(stored.autoSyncDebounceMs) : defaults.autoSyncDebounceMs,
     autoSyncMinIntervalMs: stored.autoSyncMinIntervalMs != null ? Number(stored.autoSyncMinIntervalMs) : defaults.autoSyncMinIntervalMs,
@@ -56,6 +87,7 @@ export async function getPreferences() {
     quietHoursStart: stored.quietHoursStart != null ? stored.quietHoursStart : defaults.quietHoursStart,
     quietHoursEnd: stored.quietHoursEnd != null ? stored.quietHoursEnd : defaults.quietHoursEnd,
     focusDurations: stored.focusDurations != null ? stored.focusDurations : defaults.focusDurations,
+    focusLockEnabled: stored.focusLockEnabled != null ? (stored.focusLockEnabled === true || stored.focusLockEnabled === 'true') : defaults.focusLockEnabled,
     dailySummaryEnabled: stored.dailySummaryEnabled === true || stored.dailySummaryEnabled === 'true',
     dailySummaryHour: stored.dailySummaryHour != null ? Number(stored.dailySummaryHour) : defaults.dailySummaryHour,
     // 规则引擎
@@ -152,12 +184,429 @@ export async function authFetch(url, options = {}) {
   return fetch(url, { ...options, headers });
 }
 
+// ==================== 连接诊断 ====================
+// 目标：后端连不上时告诉用户「为什么连不上」和「怎么修」，而不是只说「连接失败」。
+// 诊断只用 GET /health（后端公开端点，无需 token），并带超时，避免 UI 长时间挂起。
+
+/** 主探测超时（毫秒） */
+export const DIAGNOSIS_TIMEOUT_MS = 5000;
+/** 二次探测（no-cors）超时上限（毫秒） */
+export const DIAGNOSIS_PROBE_TIMEOUT_MS = 2500;
+
+/**
+ * 失败类型 → 面向用户的中文说明（说人话，不暴露技术黑话）。
+ * code 供程序判断，title/detail/suggestion 供界面展示。
+ */
+const DIAGNOSIS_TEMPLATES = {
+  OK: {
+    title: '后端连接正常',
+    detail: '服务器健康检查通过。',
+    suggestion: ''
+  },
+  OFFLINE: {
+    title: '你的电脑当前没有联网',
+    detail: '浏览器报告网络处于离线状态。',
+    suggestion: '请先恢复网络连接（Wi‑Fi / 网线 / 代理），再点一次同步。本地统计和图表不受影响。'
+  },
+  INVALID_URL: {
+    title: '后端地址格式不正确',
+    detail: '当前配置的后端地址不是有效的 http(s) 地址。',
+    suggestion: '请到「插件设置 → 后端 API 地址」填写形如 http://IP:端口 或 https://域名 的地址。'
+  },
+  DNS_FAILED: {
+    title: '找不到服务器（域名解析失败）',
+    detail: '浏览器无法把你填的域名解析成 IP 地址。',
+    suggestion: '请确认域名拼写无误且仍然有效；若服务器只有 IP，请直接把地址改成 http://IP:端口。'
+  },
+  TLS_ERROR: {
+    title: '服务器证书有问题',
+    detail: '已连上服务器，但它的 HTTPS 证书无法通过校验（过期、自签名或域名不匹配）。',
+    suggestion: '请给后端换上有效的证书（Let\'s Encrypt 免费），或暂时改用 http:// 地址。'
+  },
+  TIMEOUT: {
+    title: '连接服务器超时',
+    detail: '在限定时间内没有收到服务器的任何回应（数据包被静默丢弃）。',
+    suggestion: '最常见原因是云服务器安全组或系统防火墙没有放行该端口（云服务器默认只开 22/80/443）。请依次确认：1) 云控制台安全组已放行 TCP 8000；2) 服务器上 ufw/iptables 已放行；3) 服务确实在监听 0.0.0.0 而非 127.0.0.1。若以上都正常，再排查服务器负载与网络质量。'
+  },
+  PORT_UNREACHABLE: {
+    title: '无法连接到服务器',
+    detail: '浏览器无法与服务器建立连接：端口不通，或服务没有在运行。',
+    suggestion: '1) 确认后端服务已启动（systemctl status browsemind）；2) 确认云服务器安全组和系统防火墙已放行该端口；3) 确认地址里的端口号没写错。'
+  },
+  CORS_BLOCKED: {
+    title: '服务器拒绝了本扩展的请求',
+    detail: '服务器端口是通的，但拒绝了来自本扩展的跨域请求。',
+    suggestion: '请在服务器 .env 的 ALLOWED_EXTENSION_IDS 里加上本扩展的 ID（在 chrome://extensions 页面可以看到），然后重启后端服务。'
+  },
+  AUTH_FAILED: {
+    title: '服务器要求身份验证',
+    detail: '服务器拒绝了请求，因为访问令牌缺失或已失效。',
+    suggestion: '请在「插件设置」里重新填写访问令牌；如果服务器开启了 REQUIRE_TOKEN_FOR_READ，所有读取接口都必须带有效令牌。'
+  },
+  HTTPS_REQUIRED: {
+    title: '服务器要求使用加密连接（HTTPS）',
+    detail: '服务器已开启强制 HTTPS，但当前配置的是明文 HTTP 地址。',
+    suggestion: '请把后端地址改成 https:// 开头（推荐给后端配域名 + 证书）；或者在后端把 REQUIRE_HTTPS 设为 false（仅在你信任的网络里这么做）。'
+  },
+  NOT_FOUND: {
+    title: '服务器上找不到这个接口',
+    detail: '服务器在运行，但这个地址没有返回任何接口。',
+    suggestion: '多半是后端地址填错了（端口或路径不对），或者后端版本太旧、没有 /health 接口。请核对「后端 API 地址」。'
+  },
+  RATE_LIMITED: {
+    title: '请求太频繁了',
+    detail: '服务器暂时限制了请求频率。',
+    suggestion: '稍等一两分钟再试即可，自动同步会自己放慢节奏，不需要手动处理。'
+  },
+  BAD_REQUEST: {
+    title: '服务器没看懂这次请求',
+    detail: '服务器认为请求格式有问题。',
+    suggestion: '通常是前后端版本不匹配或某条数据字段异常，把后端升级到最新版本一般就能解决。'
+  },
+  SERVER_ERROR: {
+    title: '服务器内部出错了',
+    detail: '服务器进程在运行，但处理请求时出错。',
+    suggestion: '请登录服务器查看后端日志（journalctl -u browsemind -n 100）。如果健康检查返回 503，多半是数据库不可用。'
+  },
+  UNKNOWN: {
+    title: '连接失败（原因暂时无法确定）',
+    detail: '这次失败的原因浏览器没有给出明确信息。',
+    suggestion: '请先确认后端服务正在运行、端口已放行；本地统计和图表仍然可以正常使用。'
+  }
+};
+
+/**
+ * 构造一个结构化诊断结果。
+ * @param {string} code DIAGNOSIS_TEMPLATES 中的键
+ * @param {object} [overrides] 覆盖字段（detail / suggestion / raw / endpoint / latencyMs / host）
+ * @returns {{ok:boolean, code:string, title:string, detail:string, suggestion:string, raw:string, endpoint:string, latencyMs:number, host:string}}
+ */
+export function buildDiagnosis(code, overrides = {}) {
+  const key = DIAGNOSIS_TEMPLATES[code] ? code : 'UNKNOWN';
+  const tpl = DIAGNOSIS_TEMPLATES[key];
+  return {
+    ok: key === 'OK',
+    code: key,
+    title: tpl.title,
+    detail: tpl.detail,
+    suggestion: tpl.suggestion,
+    raw: '',
+    endpoint: '',
+    latencyMs: 0,
+    host: '',
+    ...overrides
+  };
+}
+
+/**
+ * 根据 HTTP 状态码（和响应体片段）判断失败原因。
+ * @param {number} status
+ * @param {string} [bodyText] 响应体前若干字符，用于区分 403 的两种成因
+ * @returns {object} 诊断结果
+ */
+export function classifyHttpStatus(status, bodyText = '') {
+  const body = String(bodyText == null ? '' : bodyText).slice(0, 500);
+  const code = Number(status) || 0;
+
+  if (code >= 200 && code < 300) return buildDiagnosis('OK', { raw: body });
+  if (code === 401) return buildDiagnosis('AUTH_FAILED', { raw: body });
+  if (code === 403) {
+    // 后端强制 HTTPS 时会返回 403 且正文提到 HTTPS / 明文
+    if (/https/i.test(body) || body.includes('明文')) return buildDiagnosis('HTTPS_REQUIRED', { raw: body });
+    return buildDiagnosis('AUTH_FAILED', { raw: body });
+  }
+  if (code === 404) return buildDiagnosis('NOT_FOUND', { raw: body });
+  if (code === 429) return buildDiagnosis('RATE_LIMITED', { raw: body });
+  if (code === 503 && /database|数据库/i.test(body)) {
+    return buildDiagnosis('SERVER_ERROR', { raw: body, detail: '服务器进程在运行，但它的数据库连不上（健康检查返回 503）。' });
+  }
+  if (code >= 500) return buildDiagnosis('SERVER_ERROR', { raw: body, detail: `服务器进程在运行，但处理请求时出错（HTTP ${code}）。` });
+  if (code >= 400) return buildDiagnosis('BAD_REQUEST', { raw: body, detail: `服务器拒绝了这次请求（HTTP ${code}）。` });
+  return buildDiagnosis('UNKNOWN', { raw: body, detail: `服务器返回了意料之外的状态（HTTP ${code}）。` });
+}
+
+/**
+ * 根据 fetch 抛出的异常判断失败原因。
+ * 浏览器出于安全考虑不会暴露底层错误细节，这里只能按异常名/文案归类；
+ * 无法区分「端口不通」和「服务没启动」时会归到 PORT_UNREACHABLE（两者修复动作一致）。
+ * @param {Error|any} error
+ * @param {{online?: boolean}} [options]
+ * @returns {object} 诊断结果
+ */
+export function classifyFetchError(error, options = {}) {
+  const name = (error && error.name) || '';
+  const message = (error && error.message) || String(error == null ? '' : error);
+  const online = options.online !== false;
+
+  if (name === 'AbortError' || /abort|timeout|timed out/i.test(message)) {
+    return buildDiagnosis('TIMEOUT', { raw: message });
+  }
+  if (online === false) return buildDiagnosis('OFFLINE', { raw: message });
+  if (/certificate|ssl|tls|self[- ]signed|ERR_CERT/i.test(message)) {
+    return buildDiagnosis('TLS_ERROR', { raw: message });
+  }
+  if (/dns|getaddrinfo|ENOTFOUND|NAME_NOT_RESOLVED/i.test(message)) {
+    return buildDiagnosis('DNS_FAILED', { raw: message });
+  }
+  return buildDiagnosis('PORT_UNREACHABLE', { raw: message });
+}
+
+/**
+ * 从一段错误文案里推断失败原因（用于同步/AI 分析失败后的兜底归类）。
+ * @param {string} message
+ * @returns {object} 诊断结果
+ */
+export function classifyErrorMessage(message) {
+  const text = String(message == null ? '' : message);
+  if (/abort|timeout|timed out/i.test(text)) return buildDiagnosis('TIMEOUT', { raw: text });
+  const statusMatch = text.match(/\b([45]\d{2})\b/);
+  if (statusMatch) return classifyHttpStatus(Number(statusMatch[1]), text);
+  if (/certificate|ssl|tls|self[- ]signed/i.test(text)) return buildDiagnosis('TLS_ERROR', { raw: text });
+  if (/dns|getaddrinfo|ENOTFOUND|NAME_NOT_RESOLVED/i.test(text)) return buildDiagnosis('DNS_FAILED', { raw: text });
+  if (/failed to fetch|networkerror|network error|load failed/i.test(text)) {
+    return buildDiagnosis('PORT_UNREACHABLE', { raw: text });
+  }
+  return buildDiagnosis('UNKNOWN', { raw: text });
+}
+
+/**
+ * 单次带超时的探测请求。
+ * @param {Function} fetchImpl
+ * @param {string} url
+ * @param {{timeoutMs:number, mode?:string}} opts
+ * @returns {Promise<{ok:boolean, response?:any, error?:any}>}
+ */
+async function _probe(fetchImpl, url, opts) {
+  const timeoutMs = Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : DIAGNOSIS_TIMEOUT_MS;
+  const canAbort = typeof AbortController === 'function';
+  const controller = canAbort ? new AbortController() : null;
+  let timer = null;
+  if (controller) {
+    timer = setTimeout(() => { try { controller.abort(); } catch { /* ignore */ } }, timeoutMs);
+  }
+  try {
+    const init = { method: 'GET', cache: 'no-store' };
+    if (opts.mode) init.mode = opts.mode;
+    if (controller) init.signal = controller.signal;
+    const response = await fetchImpl(url, init);
+    return { ok: true, response };
+  } catch (error) {
+    return { ok: false, error };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/**
+ * 诊断后端连通性，返回结构化结果（含可操作的中文建议）。
+ *
+ * 流程：GET /health → 失败时再用 no-cors 探测一次，用于区分
+ * 「端口根本不通」和「端口通但跨域/证书被拒」。
+ *
+ * @param {string} apiBaseUrl
+ * @param {{timeoutMs?:number, probeTimeoutMs?:number, fetchImpl?:Function, online?:boolean}} [options]
+ * @returns {Promise<object>} 诊断结果
+ */
+export async function diagnoseConnection(apiBaseUrl, options = {}) {
+  const base = normalizeApiBaseUrl(apiBaseUrl);
+  const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : DIAGNOSIS_TIMEOUT_MS;
+  const probeTimeoutMs = Number(options.probeTimeoutMs) > 0
+    ? Number(options.probeTimeoutMs)
+    : Math.min(DIAGNOSIS_PROBE_TIMEOUT_MS, timeoutMs);
+  const fetchImpl = options.fetchImpl || (typeof fetch === 'function' ? fetch : null);
+  const online = options.online !== undefined
+    ? options.online !== false
+    : !(typeof navigator !== 'undefined' && navigator && navigator.onLine === false);
+  const endpoint = `${base}/health`;
+  const started = Date.now();
+
+  if (!fetchImpl) {
+    return buildDiagnosis('UNKNOWN', { endpoint, raw: '当前运行环境不支持 fetch' });
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(base);
+  } catch {
+    return buildDiagnosis('INVALID_URL', { endpoint, raw: base });
+  }
+  if (!/^https?:$/i.test(parsed.protocol)) {
+    return buildDiagnosis('INVALID_URL', { endpoint, raw: base, detail: `地址协议「${parsed.protocol}」不是 http/https。` });
+  }
+  if (online === false) {
+    return buildDiagnosis('OFFLINE', { endpoint, host: parsed.host });
+  }
+
+  const primary = await _probe(fetchImpl, endpoint, { timeoutMs });
+  const latencyMs = Date.now() - started;
+
+  if (primary.ok && primary.response) {
+    const resp = primary.response;
+    let body = '';
+    try {
+      body = typeof resp.text === 'function' ? String(await resp.text()).slice(0, 500) : '';
+    } catch { /* 读不到正文不影响状态码判断 */ }
+    const diag = classifyHttpStatus(resp.status, body);
+    return { ...diag, endpoint, latencyMs, host: parsed.host };
+  }
+
+  const first = classifyFetchError(primary.error, { online });
+  if (first.code === 'TIMEOUT' || first.code === 'OFFLINE') {
+    return { ...first, endpoint, latencyMs, host: parsed.host };
+  }
+
+  // 二次探测：no-cors 请求不校验跨域，能成功说明服务器端口可达
+  const probe = await _probe(fetchImpl, endpoint, { timeoutMs: probeTimeoutMs, mode: 'no-cors' });
+  const totalMs = Date.now() - started;
+
+  if (probe.ok) {
+    return {
+      ...buildDiagnosis('CORS_BLOCKED', { raw: first.raw }),
+      endpoint,
+      latencyMs: totalMs,
+      host: parsed.host
+    };
+  }
+
+  const second = classifyFetchError(probe.error, { online });
+  let code = 'PORT_UNREACHABLE';
+  if (second.code === 'TLS_ERROR' || first.code === 'TLS_ERROR') code = 'TLS_ERROR';
+  else if (second.code === 'DNS_FAILED' || first.code === 'DNS_FAILED') code = 'DNS_FAILED';
+  else if (second.code === 'TIMEOUT') code = 'TIMEOUT';
+
+  const detail = code === 'PORT_UNREACHABLE'
+    ? `浏览器无法与 ${parsed.host} 建立连接：端口不通，或后端服务没有在运行。`
+    : undefined;
+  return {
+    ...buildDiagnosis(code, { raw: first.raw || second.raw, ...(detail ? { detail } : {}) }),
+    endpoint,
+    latencyMs: totalMs,
+    host: parsed.host
+  };
+}
+
+/**
+ * 把诊断结果压成一段纯文本（用于 title 悬停提示）。
+ * @param {object} diag
+ * @returns {string}
+ */
+export function formatDiagnosisText(diag) {
+  if (!diag || !diag.title) return '';
+  const parts = [diag.title];
+  if (diag.detail) parts.push(diag.detail);
+  if (diag.suggestion) parts.push('怎么修：' + diag.suggestion);
+  return parts.filter(Boolean).join('\n');
+}
+
+/**
+ * 把诊断结果渲染成安全 HTML 片段（所有动态内容都经过 escapeHtml）。
+ * @param {object} diag
+ * @returns {string}
+ */
+export function renderDiagnosisHtml(diag) {
+  if (!diag || !diag.title) return '';
+  const rows = [`<div class="conn-diag-title">${escapeHtml(diag.title)}</div>`];
+  if (diag.detail) rows.push(`<div class="conn-diag-detail">${escapeHtml(diag.detail)}</div>`);
+  if (diag.suggestion) {
+    rows.push(`<div class="conn-diag-suggestion"><strong>怎么修：</strong>${escapeHtml(diag.suggestion)}</div>`);
+  }
+  const meta = [];
+  if (diag.endpoint) meta.push(`检测地址：${escapeHtml(diag.endpoint)}`);
+  if (diag.latencyMs) meta.push(`耗时 ${escapeHtml(String(diag.latencyMs))} 毫秒`);
+  if (meta.length) rows.push(`<div class="conn-diag-meta">${meta.join(' · ')}</div>`);
+  if (diag.raw) rows.push(`<div class="conn-diag-raw">${escapeHtml(String(diag.raw).slice(0, 300))}</div>`);
+  return `<div class="conn-diag" data-diag-code="${escapeHtml(diag.code || '')}">${rows.join('')}</div>`;
+}
+
+/**
+ * 把同步失败翻译成用户能看懂的话，并明确「本地数据没丢」。
+ * @param {Error|any} error
+ * @returns {{ok:boolean, localDataIntact:boolean, title:string, message:string, suggestion:string, diagnosis:object, raw:string}}
+ */
+export function describeSyncFailure(error) {
+  const raw = (error && error.message) || String(error == null ? '' : error);
+  const diagnosis = (error && error.diagnosis) || classifyErrorMessage(raw);
+  return {
+    ok: false,
+    localDataIntact: true,
+    title: '数据没有上传成功',
+    message: `本地数据完好，只是没能上传到服务器。${diagnosis.title}。`,
+    suggestion: diagnosis.suggestion,
+    diagnosis,
+    raw
+  };
+}
+
+// ==================== 自动同步退避 ====================
+// background.js 的 scheduleAutoSync() 只有防抖 + 最小间隔，失败后不会拉长间隔，
+// 后端长期不可达时会反复发起连接检查。这里提供指数退避 + 抖动 + 上限的纯函数与存储助手，
+// 供调用方在失败时记录、在成功时清零。
+
+/** 首次失败后的等待时长（毫秒） */
+export const AUTO_SYNC_BACKOFF_BASE_MS = 60 * 1000;
+/** 退避上限（毫秒） */
+export const AUTO_SYNC_BACKOFF_MAX_MS = 30 * 60 * 1000;
+
+/**
+ * 计算指数退避等待时长（带抖动与上限）。
+ * @param {number} attempt 已连续失败的次数（从 0 开始）
+ * @param {{baseMs?:number, maxMs?:number, jitter?:number, random?:number}} [options]
+ * @returns {number} 毫秒
+ */
+export function computeBackoffDelay(attempt, options = {}) {
+  const baseMs = Number(options.baseMs) > 0 ? Number(options.baseMs) : AUTO_SYNC_BACKOFF_BASE_MS;
+  const maxMs = Number(options.maxMs) > 0 ? Number(options.maxMs) : AUTO_SYNC_BACKOFF_MAX_MS;
+  const jitter = options.jitter === undefined ? 0.2 : Number(options.jitter) || 0;
+  const n = Math.max(0, Math.floor(Number(attempt) || 0));
+  const exponential = Math.min(maxMs, baseMs * Math.pow(2, n));
+  if (!jitter) return Math.round(exponential);
+  const rand = options.random === undefined ? Math.random() : Number(options.random);
+  const factor = 1 + (Math.max(0, Math.min(1, rand)) * 2 - 1) * jitter; // [1-jitter, 1+jitter]
+  return Math.max(1000, Math.round(Math.min(maxMs, exponential * factor)));
+}
+
+/**
+ * 记录一次自动同步失败，并算出下一次允许重试的时间。
+ * @param {number} [now]
+ * @returns {Promise<{attempt:number, delayMs:number, nextRetryAt:number}>}
+ */
+export async function recordAutoSyncFailure(now = Date.now()) {
+  const { autoSyncFailures = 0 } = await chrome.storage.local.get('autoSyncFailures');
+  const attempt = Math.max(0, Number(autoSyncFailures) || 0);
+  const delayMs = computeBackoffDelay(attempt);
+  const nextRetryAt = now + delayMs;
+  await chrome.storage.local.set({ autoSyncFailures: attempt + 1, autoSyncNextRetryAt: nextRetryAt });
+  return { attempt: attempt + 1, delayMs, nextRetryAt };
+}
+
+/**
+ * 同步成功后清零退避状态。
+ * @returns {Promise<void>}
+ */
+export async function clearAutoSyncFailure() {
+  await chrome.storage.local.set({ autoSyncFailures: 0, autoSyncNextRetryAt: 0 });
+}
+
+/**
+ * 当前是否允许发起自动同步（退避窗口内返回 false）。
+ * @param {number} [now]
+ * @returns {Promise<boolean>}
+ */
+export async function shouldAutoSyncNow(now = Date.now()) {
+  const { autoSyncNextRetryAt = 0 } = await chrome.storage.local.get('autoSyncNextRetryAt');
+  return !(Number(autoSyncNextRetryAt) > now);
+}
+
 export class DataSync {
   constructor(apiBaseUrl = DEFAULT_API_BASE_URL) {
-    this.apiBaseUrl = apiBaseUrl;
+    this.apiBaseUrl = normalizeApiBaseUrl(apiBaseUrl);
     this.userId = null;
     this._initPromise = null; // mutex for concurrent initUserId() calls
     this._authToken = null;
+    /** 最近一次诊断结果（供 UI 展示原因与修复建议） */
+    this.lastDiagnosis = null;
+    this._diagnosisPromise = null;
+    this._diagnosisTime = 0;
   }
 
   async _getAuthHeaders() {
@@ -406,35 +855,60 @@ export class DataSync {
     } finally { release(); }
   }
 
-  // 检查服务器连接
-  // 连接检查去重：并发调用共享同一个 Promise
-  _connectionPromise = null;
-  _connectionTime = 0;
-
+  // 检查服务器连接（保持返回布尔值的旧契约）
+  // 与 diagnose() 共用同一份探测结果，避免同一界面里重复探测、拖慢本地渲染。
   async checkConnection() {
-    const now = Date.now();
-    // 10 秒内复用上次结果
-    if (this._connectionPromise && now - this._connectionTime < 10000) {
-      return this._connectionPromise;
-    }
-    this._connectionTime = now;
-    this._connectionPromise = this._doCheckConnection().catch(() => false);
-    return this._connectionPromise;
+    const diag = await this.diagnose({ checkAuth: false, timeoutMs: 8000, probeTimeoutMs: 2000 });
+    return !!(diag && diag.ok);
   }
 
-  async _doCheckConnection() {
-    try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 8000);
-      const response = await fetch(`${this.apiBaseUrl}/`, {
-        method: 'GET',
-        signal: controller.signal
-      });
-      clearTimeout(timer);
-      return response.ok;
-    } catch (error) {
-      return false;
+  /**
+   * 诊断后端连通性，返回结构化结果（原因 + 修复建议）。
+   * 默认 10 秒内复用上次结果；options.force 为 true 时强制重新探测。
+   * @param {{force?:boolean, checkAuth?:boolean, timeoutMs?:number}} [options]
+   * @returns {Promise<object>}
+   */
+  async diagnose(options = {}) {
+    const now = Date.now();
+    if (!options.force && this._diagnosisPromise && now - this._diagnosisTime < 10000) {
+      return this._diagnosisPromise;
     }
+    this._diagnosisTime = now;
+    this._diagnosisPromise = this._doDiagnose(options).catch((e) => {
+      const diag = classifyErrorMessage(e && e.message);
+      this.lastDiagnosis = diag;
+      return diag;
+    });
+    return this._diagnosisPromise;
+  }
+
+  async _doDiagnose(options) {
+    const diag = await diagnoseConnection(this.apiBaseUrl, options);
+
+    // 连得上时再探测一次需要令牌的只读接口，用于发现 401/403 鉴权问题
+    if (diag.ok && options.checkAuth !== false) {
+      try {
+        await this.initUserId();
+        const authHeaders = await this._getAuthHeaders();
+        const url = `${this.apiBaseUrl}/api/settings/${this.userId}`;
+        const resp = await fetch(url, { method: 'GET', headers: authHeaders, cache: 'no-store' });
+        if (resp && (resp.status === 401 || resp.status === 403)) {
+          let body = '';
+          try { body = String(await resp.text()).slice(0, 500); } catch { /* ignore */ }
+          const authDiag = classifyHttpStatus(resp.status, body);
+          diag.ok = false;
+          diag.code = authDiag.code;
+          diag.title = authDiag.title;
+          diag.detail = authDiag.detail;
+          diag.suggestion = authDiag.suggestion;
+          diag.raw = authDiag.raw;
+          diag.endpoint = url;
+        }
+      } catch { /* 鉴权探测失败不覆盖连通性结论 */ }
+    }
+
+    this.lastDiagnosis = diag;
+    return diag;
   }
 
   // 双向同步设置 — 三方决策：云端更新→拉取 / 本地更新→推送 / 首次→推送本地
@@ -604,5 +1078,5 @@ export class DataSync {
 
 // 导出模块
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { DataSync, getPreferences, escapeHtml, validateBrowsingData, compressRecords, decompressRecords, fetchWithRetry, formatDuration, authFetch };
+  module.exports = { DataSync, getPreferences, escapeHtml, validateBrowsingData, compressRecords, decompressRecords, fetchWithRetry, formatDuration, authFetch, DEFAULT_API_BASE_URL, DEFAULT_PREFERENCES, normalizeApiBaseUrl, isInsecureApiBaseUrl, DIAGNOSIS_TIMEOUT_MS, DIAGNOSIS_PROBE_TIMEOUT_MS, buildDiagnosis, classifyHttpStatus, classifyFetchError, classifyErrorMessage, diagnoseConnection, formatDiagnosisText, renderDiagnosisHtml, describeSyncFailure, AUTO_SYNC_BACKOFF_BASE_MS, AUTO_SYNC_BACKOFF_MAX_MS, computeBackoffDelay, recordAutoSyncFailure, clearAutoSyncFailure, shouldAutoSyncNow };
 }

@@ -7,6 +7,28 @@ export function _toLocalDate(ts) {
 }
 
 /**
+ * 判断一个标签页 URL 是否属于「可统计的用户浏览页面」。
+ * 扩展自身页面（popup/dashboard/focus/blocked）、浏览器内部页面都不可统计。
+ * @param {string} url
+ * @returns {boolean}
+ */
+export function isTrackableTabUrl(url) {
+  if (!url || typeof url !== 'string') return false;
+  if (url.startsWith('chrome-extension://')) return false;
+  if (url.startsWith('chrome://')) return false;
+  if (url.startsWith('devtools://')) return false;
+  if (url.startsWith('edge://')) return false;
+  if (url.startsWith('view-source:')) return false;
+  if (url.startsWith('about:')) return false;
+  try {
+    const protocol = new URL(url).protocol;
+    return protocol === 'http:' || protocol === 'https:' || protocol === 'file:';
+  } catch {
+    return false;
+  }
+}
+
+/**
  * 数据清洗：提取域名、去重、分组
  */
 export class DataProcessor {
@@ -763,11 +785,22 @@ export class HabitScorer {
     this.data = browsingData;
     this.focusSessions = focusSessions;
     this._blackholeDetector = new LocalAdvancedAnalyzer(30);
+    // Pre-group data by date for O(1) lookups
+    this._dateMap = new Map();
+    for (const r of browsingData) {
+      const d = r.date;
+      if (!this._dateMap.has(d)) this._dateMap.set(d, []);
+      this._dateMap.get(d).push(r);
+    }
+  }
+
+  _getDayData(date) {
+    return this._dateMap.get(date) || [];
   }
 
   // 每日评分（满分 100）：学习比例(0-40) + 专注完成率(0-25) + 黑洞惩罚(0-20) + 浏览分散度(0-15)
   computeDailyScore(date) {
-    const dayData = this.data.filter(r => r.date === date);
+    const dayData = this._getDayData(date);
     if (!dayData.length) return null;
     const totalDuration = dayData.reduce((s, r) => s + (r.duration || 0), 0);
     if (totalDuration < 300) return null;
@@ -806,7 +839,7 @@ export class HabitScorer {
     let totalFocus = 0, totalTime = 0;
     for (let i = 0; i < days; i++) {
       const dateStr = _toLocalDate(today - i * 86400000);
-      const dayData = this.data.filter(r => r.date === dateStr);
+      const dayData = this._getDayData(dateStr);
       const t = dayData.reduce((s, r) => s + (r.duration || 0), 0);
       const f = dayData.filter(r => r.category === 'learning' || r.category === 'coding')
         .reduce((s, r) => s + (r.duration || 0), 0);
@@ -848,7 +881,7 @@ export class HabitScorer {
       const endTime = end.getTime();
       for (let t = startTime; t < endTime; t += 86400000) {
         const ds = _toLocalDate(new Date(t));
-        const dayData = this.data.filter(r => r.date === ds);
+        const dayData = this._getDayData(ds);
         total += dayData.reduce((s, r) => s + (r.duration || 0), 0);
         focus += dayData.filter(r => r.category === 'learning' || r.category === 'coding').reduce((s, r) => s + (r.duration || 0), 0);
         const score = this.computeDailyScore(ds);
@@ -875,7 +908,284 @@ export class HabitScorer {
   }
 }
 
+// ==================== 数据可靠性：完整性 / 备份 / 恢复（纯函数，无副作用） ====================
+
+// chrome.storage.local 配额（未申请 unlimitedStorage 时的硬上限）
+export const STORAGE_QUOTA_BYTES = 10 * 1024 * 1024;
+// 备份保留份数与总预算（备份本身占配额，必须留出主数据空间）
+export const BACKUP_MAX_SNAPSHOTS = 3;
+export const BACKUP_BUDGET_BYTES = 2 * 1024 * 1024;
+// 自动备份节流：距上次备份至少间隔一天，或数据量变化达到阈值
+export const BACKUP_MIN_INTERVAL_MS = 24 * 60 * 60 * 1000;
+export const BACKUP_CHANGE_THRESHOLD = 200;
+// 配额水位
+export const QUOTA_WARN_RATIO = 0.75;
+export const QUOTA_CRITICAL_RATIO = 0.9;
+
+/**
+ * 估算字符串的 UTF-8 字节数（不依赖 TextEncoder，service worker / vm 沙箱均可用）
+ * @param {string} str
+ * @returns {number}
+ */
+export function estimateUtf8Bytes(str) {
+  if (typeof str !== 'string' || !str.length) return 0;
+  let bytes = 0;
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    if (code < 0x80) bytes += 1;
+    else if (code < 0x800) bytes += 2;
+    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < str.length) { bytes += 4; i++; } // 代理对
+    else bytes += 3;
+  }
+  return bytes;
+}
+
+/**
+ * 估算任意可 JSON 序列化值的存储字节数
+ * @param {*} value
+ * @returns {number}
+ */
+export function estimateJsonBytes(value) {
+  try { return estimateUtf8Bytes(JSON.stringify(value)); } catch { return 0; }
+}
+
+/**
+ * 记录指纹（校验和用）：覆盖会参与恢复的关键字段。
+ * 同时兼容完整记录（url/visitTime/...）与备份压缩记录（u/v/...），
+ * 保证 buildBackupSnapshot 与 verifyBackupSnapshot 算出同一个值。
+ * @param {object} r
+ * @returns {string}
+ */
+function _checksumLine(r) {
+  const pick = (full, short) => (r[full] !== undefined ? r[full] : r[short]);
+  return `${pick('url', 'u')}|${pick('visitTime', 'v')}|${pick('duration', 's') || 0}|${pick('date', 'dt') || ''}|${pick('domain', 'd') || ''}|${pick('category', 'c') || ''}`;
+}
+
+/**
+ * 计算记录数组的校验和（FNV-1a 32 位），用于检测存储损坏
+ * @param {Array} records
+ * @returns {string} 8 位十六进制
+ */
+export function computeRecordsChecksum(records) {
+  const list = Array.isArray(records) ? records : [];
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < list.length; i++) {
+    const r = list[i];
+    const line = (r && typeof r === 'object') ? _checksumLine(r) : ' ';
+    for (let j = 0; j < line.length; j++) {
+      hash ^= line.charCodeAt(j);
+      hash = Math.imul(hash, 0x01000193) >>> 0;
+    }
+    hash ^= 0x0a;
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0');
+}
+
+/**
+ * 清洗并修复浏览记录数组：损坏条目被隔离（丢弃并计数），可修复字段被补齐。
+ * 永不抛错 —— 调用方据此判断是否需要从备份恢复。
+ * @param {*} records
+ * @returns {{records:Array, repaired:number, dropped:number, corrupted:boolean, reasons:object}}
+ */
+export function sanitizeBrowsingRecords(records) {
+  const out = { records: [], repaired: 0, dropped: 0, corrupted: false, reasons: {} };
+  if (!Array.isArray(records)) { out.corrupted = true; out.reasons.not_array = 1; return out; }
+  const _drop = (reason) => { out.dropped++; out.reasons[reason] = (out.reasons[reason] || 0) + 1; };
+
+  for (const r of records) {
+    if (!r || typeof r !== 'object' || Array.isArray(r)) { _drop('not_object'); continue; }
+    if (typeof r.url !== 'string' || !r.url) { _drop('missing_url'); continue; }
+    const visitTime = Number(r.visitTime);
+    if (!Number.isFinite(visitTime) || visitTime <= 0) { _drop('invalid_visitTime'); continue; }
+
+    const rec = { ...r, visitTime };
+    let fixed = false;
+    if (typeof rec.duration !== 'number' || !Number.isFinite(rec.duration) || rec.duration < 0) {
+      rec.duration = 0; fixed = true;
+    }
+    if (typeof rec.date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(rec.date)) {
+      try { rec.date = _toLocalDate(visitTime); } catch { rec.date = _toLocalDate(Date.now()); }
+      fixed = true;
+    }
+    if (!rec.domain) {
+      try { rec.domain = WebsiteClassifier.normalizeDomain(new URL(rec.url).hostname); } catch { rec.domain = null; }
+      fixed = true;
+    }
+    if (!rec.category) { rec.category = 'other'; fixed = true; }
+    if (typeof rec.title !== 'string') { rec.title = rec.title == null ? '' : String(rec.title); fixed = true; }
+
+    if (fixed) out.repaired++;
+    out.records.push(rec);
+  }
+  return out;
+}
+
+// 备份压缩：缩短键名以节省配额（可完整还原）
+const _PACK_FIELDS = [['url', 'u'], ['title', 't'], ['domain', 'd'], ['category', 'c'], ['visitTime', 'v'], ['duration', 's'], ['date', 'dt']];
+
+/**
+ * 打包记录用于备份存储（缩短键名）
+ * @param {Array} records
+ * @returns {Array}
+ */
+export function packRecordsForBackup(records) {
+  const list = Array.isArray(records) ? records : [];
+  return list.map(r => {
+    const packed = {};
+    for (const [from, to] of _PACK_FIELDS) {
+      if (r && r[from] !== undefined && r[from] !== null) packed[to] = r[from];
+    }
+    return packed;
+  });
+}
+
+/**
+ * 解包备份记录，恢复完整字段名
+ * @param {Array} packed
+ * @returns {Array}
+ */
+export function unpackRecordsFromBackup(packed) {
+  const list = Array.isArray(packed) ? packed : [];
+  return list.map(p => {
+    const r = {};
+    if (!p || typeof p !== 'object') return r;
+    for (const [from, to] of _PACK_FIELDS) {
+      if (p[to] !== undefined) r[from] = p[to];
+    }
+    return r;
+  });
+}
+
+/**
+ * 构建备份快照（含校验和与体积）
+ * @param {Array} records 完整记录数组
+ * @param {number} [now]
+ * @returns {{version:number, createdAt:number, count:number, bytes:number, checksum:string, records:Array}}
+ */
+export function buildBackupSnapshot(records, now = Date.now()) {
+  const list = Array.isArray(records) ? records : [];
+  const packed = packRecordsForBackup(list);
+  return {
+    version: 1,
+    createdAt: now,
+    count: list.length,
+    bytes: estimateJsonBytes(packed),
+    checksum: computeRecordsChecksum(packed),
+    records: packed
+  };
+}
+
+/**
+ * 校验备份快照并还原完整记录
+ * @param {*} snapshot
+ * @returns {{ok:boolean, reason:string, records:Array, count:number}}
+ */
+export function verifyBackupSnapshot(snapshot) {
+  const fail = (reason, extra) => ({ ok: false, reason, records: [], count: 0, ...(extra || {}) });
+  if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) return fail('not_object');
+  if (!Array.isArray(snapshot.records)) return fail('records_not_array');
+  if (typeof snapshot.checksum !== 'string' || !snapshot.checksum) return fail('missing_checksum');
+  const actual = computeRecordsChecksum(snapshot.records);
+  if (actual !== snapshot.checksum) return fail('checksum_mismatch', { expected: snapshot.checksum, actual });
+  const records = unpackRecordsFromBackup(snapshot.records);
+  return { ok: true, reason: 'ok', records, count: records.length };
+}
+
+/**
+ * 判断是否应当创建新备份（低开销：防抖 + 变化量阈值）
+ * @param {{hasBackup?:boolean, lastBackupAt?:number, lastBackupCount?:number, currentCount?:number}} state
+ * @param {number} [now]
+ * @param {{minIntervalMs?:number, changeThreshold?:number}} [opts]
+ * @returns {{should:boolean, reason:string}}
+ */
+export function shouldCreateBackup(state = {}, now = Date.now(), opts = {}) {
+  const minInterval = Number.isFinite(opts.minIntervalMs) ? opts.minIntervalMs : BACKUP_MIN_INTERVAL_MS;
+  const threshold = Number.isFinite(opts.changeThreshold) ? opts.changeThreshold : BACKUP_CHANGE_THRESHOLD;
+  const currentCount = Number(state.currentCount) || 0;
+  const lastBackupAt = Number(state.lastBackupAt) || 0;
+  const lastBackupCount = Number(state.lastBackupCount) || 0;
+
+  if (!state.hasBackup) return { should: true, reason: 'no_backup' };
+  if (currentCount <= 0) return { should: false, reason: 'empty_data' };
+  const delta = currentCount - lastBackupCount;
+  if (Math.abs(delta) >= threshold) return { should: true, reason: 'change_threshold' };
+  if (now - lastBackupAt >= minInterval) return { should: true, reason: 'interval' };
+  return { should: false, reason: 'not_due' };
+}
+
+/**
+ * 备份保留计划：按时间倒序保留最近 maxCount 份，且总字节不超过预算。
+ * 至少保留最新一份 —— 绝不把唯一备份裁掉。
+ * @param {Array} snapshots
+ * @param {number} [maxCount]
+ * @param {number} [budgetBytes]
+ * @returns {{keep:Array, drop:Array, totalBytes:number}}
+ */
+export function planBackupRetention(snapshots, maxCount = BACKUP_MAX_SNAPSHOTS, budgetBytes = BACKUP_BUDGET_BYTES) {
+  const list = (Array.isArray(snapshots) ? snapshots : [])
+    .filter(s => s && typeof s === 'object')
+    .slice()
+    .sort((a, b) => (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0));
+  const keep = [];
+  const keepIds = new Set();
+  let totalBytes = 0;
+  for (const snap of list) {
+    const bytes = Number(snap.bytes) || 0;
+    if (keep.length >= maxCount) break;
+    if (totalBytes + bytes > budgetBytes && keep.length > 0) continue;
+    keep.push(snap);
+    keepIds.add(snap.createdAt);
+    totalBytes += bytes;
+  }
+  return { keep, drop: list.filter(s => !keepIds.has(s.createdAt)), totalBytes };
+}
+
+/**
+ * 配额水位判定
+ * @param {number} usageBytes
+ * @param {number} [quotaBytes]
+ * @returns {'ok'|'warning'|'critical'}
+ */
+export function computeStorageLevel(usageBytes, quotaBytes = STORAGE_QUOTA_BYTES) {
+  const usage = Number(usageBytes) || 0;
+  const quota = Number(quotaBytes) || STORAGE_QUOTA_BYTES;
+  const ratio = quota > 0 ? usage / quota : 0;
+  if (ratio >= QUOTA_CRITICAL_RATIO) return 'critical';
+  if (ratio >= QUOTA_WARN_RATIO) return 'warning';
+  return 'ok';
+}
+
+/**
+ * 合并两组记录（按 url+visitTime 去重，已有记录优先）。
+ * 恢复与导入共用：只增不减，绝不覆盖已有数据。
+ * @param {Array} existing
+ * @param {Array} incoming
+ * @returns {{records:Array, added:number, skipped:number}}
+ */
+export function mergeBrowsingRecords(existing, incoming) {
+  const base = Array.isArray(existing) ? existing : [];
+  const add = Array.isArray(incoming) ? incoming : [];
+  const seen = new Set(base.map(r => `${r.url}-${r.visitTime}`));
+  const appended = [];
+  let skipped = 0;
+  for (const r of add) {
+    const key = `${r.url}-${r.visitTime}`;
+    if (seen.has(key)) { skipped++; continue; }
+    seen.add(key);
+    appended.push(r);
+  }
+  return { records: base.concat(appended), added: appended.length, skipped };
+}
+
 // 导出模块
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { DataProcessor, WebsiteClassifier, StatisticsAnalyzer, LocalAdvancedAnalyzer, HabitScorer };
+  module.exports = {
+    DataProcessor, WebsiteClassifier, StatisticsAnalyzer, LocalAdvancedAnalyzer, HabitScorer, isTrackableTabUrl,
+    STORAGE_QUOTA_BYTES, BACKUP_MAX_SNAPSHOTS, BACKUP_BUDGET_BYTES, BACKUP_MIN_INTERVAL_MS, BACKUP_CHANGE_THRESHOLD,
+    QUOTA_WARN_RATIO, QUOTA_CRITICAL_RATIO,
+    estimateUtf8Bytes, estimateJsonBytes, computeRecordsChecksum, sanitizeBrowsingRecords,
+    packRecordsForBackup, unpackRecordsFromBackup, buildBackupSnapshot, verifyBackupSnapshot,
+    shouldCreateBackup, planBackupRetention, computeStorageLevel, mergeBrowsingRecords
+  };
 }

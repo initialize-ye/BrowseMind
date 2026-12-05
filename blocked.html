@@ -11,94 +11,127 @@
     align-items: center;
     justify-content: center;
     min-height: 100vh;
-    margin: 0;
-    background: var(--bg);
-    font-family: system-ui, -apple-system, sans-serif;
-    color: var(--text);
+    padding: var(--space-6);
+    background:
+      radial-gradient(900px 520px at 50% -10%, var(--red-glow), transparent 70%),
+      var(--bg);
   }
+
   .blocked-card {
-    max-width: 420px;
-    width: 90%;
-    padding: var(--space-5);
+    max-width: 440px;
+    width: 100%;
+    padding: var(--space-7) var(--space-6) var(--space-6);
     background: var(--surface);
     border: 1px solid var(--line);
     border-radius: var(--radius-lg);
-    box-shadow: var(--shadow);
+    box-shadow: var(--shadow-pop);
     text-align: center;
+    animation: fadeSlideUp 0.4s var(--ease-out) both;
   }
+
   .blocked-icon {
-    font-size: 48px;
-    margin-bottom: var(--space-3);
+    width: 56px;
+    height: 56px;
+    margin: 0 auto var(--space-4);
+    border-radius: 50%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--red-soft);
+    color: var(--red);
   }
+  .blocked-icon svg { width: 26px; height: 26px; stroke: currentColor; fill: none; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+
   .blocked-title {
-    font-size: 1.25rem;
+    font-size: var(--fs-xl);
     font-weight: 700;
+    letter-spacing: var(--tracking-tight);
     margin-bottom: var(--space-2);
     color: var(--text);
   }
   .blocked-rule {
-    font-size: 0.875rem;
+    font-size: var(--fs-sm);
     color: var(--muted);
-    margin-bottom: var(--space-1);
+    line-height: var(--lh-normal);
   }
   .blocked-domain {
-    font-size: 0.875rem;
+    display: inline-block;
+    margin-top: var(--space-3);
+    padding: 4px 12px;
+    border-radius: var(--radius-pill);
+    background: var(--accent-soft);
+    color: var(--accent-ink);
+    font-size: var(--fs-sm);
     font-weight: 600;
-    color: var(--accent);
-    margin-bottom: var(--space-4);
     word-break: break-all;
   }
+  .blocked-domain:empty { display: none; }
+
   .cooldown-timer {
-    font-size: 2rem;
-    font-weight: 700;
+    font-size: clamp(2.5rem, 8vw, 3.5rem);
+    font-weight: 800;
     color: var(--accent);
-    margin: var(--space-3) 0;
+    margin: var(--space-5) 0 var(--space-1);
     font-variant-numeric: tabular-nums;
+    letter-spacing: var(--tracking-tighter);
+    line-height: 1;
   }
   .cooldown-label {
-    font-size: 0.8rem;
+    font-size: var(--fs-xs);
     color: var(--muted);
-    margin-bottom: var(--space-4);
+    margin-top: var(--space-3);
   }
+  #blockHint {
+    padding: 10px 14px;
+    border-radius: var(--radius-sm);
+    background: var(--surface-2);
+    color: var(--text-2);
+  }
+
   .btn-group {
     display: flex;
     flex-direction: column;
     gap: var(--space-2);
+    margin-top: var(--space-6);
   }
   .btn {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    padding: 10px 20px;
+    gap: 6px;
+    padding: 11px 20px;
     border-radius: var(--radius-sm);
-    font-size: 0.875rem;
+    font-size: var(--fs-sm);
     font-weight: 600;
     cursor: pointer;
-    border: none;
-    transition: background 0.15s, opacity 0.15s;
+    border: 1px solid transparent;
+    min-height: 44px;
+    box-shadow: none;
+    transition: background var(--dur) var(--ease-out), border-color var(--dur) var(--ease-out),
+                color var(--dur) var(--ease-out), opacity var(--dur) var(--ease-out), box-shadow var(--dur) var(--ease-out);
   }
   .btn-secondary {
-    background: var(--surface-2);
-    color: var(--text);
-    border: 1px solid var(--line);
+    background: var(--surface);
+    color: var(--text-2);
+    border-color: var(--line);
   }
-  .btn-secondary:hover { background: var(--line); }
+  .btn-secondary:hover { background: var(--surface-2); border-color: var(--line-strong); color: var(--text); box-shadow: var(--shadow); }
   .btn-primary {
     background: var(--accent);
-    color: #fff;
+    color: var(--on-accent);
     opacity: 0.4;
     pointer-events: none;
   }
-  .btn-primary.active {
-    opacity: 1;
-    pointer-events: auto;
-  }
-  .btn-primary.active:hover { filter: brightness(1.1); }
+  .btn-primary.active { opacity: 1; pointer-events: auto; }
+  .btn-primary.active:hover { background: var(--accent-hover); box-shadow: 0 3px 12px var(--accent-glow-md); }
+  .btn:focus-visible { outline: none; box-shadow: var(--ring); }
 </style>
 </head>
 <body>
   <div class="blocked-card">
-    <div class="blocked-icon" role="img" aria-label="页面已阻断">&#128683;</div>
+    <div class="blocked-icon" role="img" aria-label="页面已阻断">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M5.7 5.7l12.6 12.6"/></svg>
+    </div>
     <div class="blocked-title" id="ruleName">页面已阻断</div>
     <div class="blocked-rule" id="ruleDesc">此站点已被 BrowseMind 规则阻断</div>
     <div class="blocked-domain" id="blockedDomain"></div>
@@ -106,6 +139,7 @@
       <div class="cooldown-timer" id="cooldownTimer">--:--</div>
       <div class="cooldown-label">冷却倒计时结束后可继续访问</div>
     </div>
+    <div id="blockHint" class="cooldown-label" style="display:none">此站点已被硬阻断，如需访问请在规则中调整</div>
     <div class="btn-group">
       <button class="btn btn-primary" id="continueBtn">继续访问</button>
       <button class="btn btn-secondary" id="backBtn">返回上页</button>
@@ -121,10 +155,12 @@
 
   // 从 storage 获取规则信息
   let _cooldownInterval = null;
+  let _isHardBlock = true; // 默认硬阻断：未确认规则类型前不允许绕过
   chrome.storage.local.get('rules', (result) => {
     if (chrome.runtime.lastError) {
       document.getElementById('ruleDesc').textContent = '无法读取规则数据';
-      document.getElementById('continueBtn').classList.add('active');
+      // 读不到规则时保守处理：不允许绕过
+      document.getElementById('continueBtn').style.display = 'none';
       return;
     }
     try {
@@ -139,8 +175,9 @@
         else if (cond.type === 'continuous_duration') desc = `连续浏览超过 ${Math.round(cond.value / 60)} 分钟`;
         document.getElementById('ruleDesc').textContent = desc || '此站点已被 BrowseMind 规则阻断';
 
-        // cooldown 类型：显示倒计时（基于 Date.now() 防止 tab 节流导致的漂移）
+        // cooldown 类型：显示倒计时，结束后可继续访问
         if (rule.action?.type === 'cooldown' && rule.action?.cooldownMinutes) {
+          _isHardBlock = false;
           const section = document.getElementById('cooldownSection');
           section.style.display = 'block';
           const btn = document.getElementById('continueBtn');
@@ -163,16 +200,20 @@
           updateTimer();
           _cooldownInterval = setInterval(updateTimer, 1000);
         } else {
-          // block 类型：直接可继续
-          document.getElementById('continueBtn').classList.add('active');
+          // block 类型：硬阻断，不提供绕过入口
+          _isHardBlock = true;
+          document.getElementById('continueBtn').style.display = 'none';
+          document.getElementById('blockHint').style.display = 'block';
         }
       } else {
         document.getElementById('ruleDesc').textContent = '规则数据未找到，可能已被删除';
+        // 规则已不存在：放行，避免把用户永久困在阻断页
+        _isHardBlock = false;
         document.getElementById('continueBtn').classList.add('active');
       }
     } catch {
       document.getElementById('ruleDesc').textContent = '无法加载规则详情';
-      document.getElementById('continueBtn').classList.add('active');
+      document.getElementById('continueBtn').style.display = 'none';
     }
   });
 
@@ -191,8 +232,25 @@
     }
   }
 
+  // 「继续访问」：仅 cooldown 类型可用。必须先通知 background 临时放行该域名，
+  // 否则 DNR 会在跳转后立刻再次拦截，形成死循环。
   function continueAccess() {
-    goBack();
+    const btn = document.getElementById('continueBtn');
+    if (!btn.classList.contains('active')) return;
+    if (_isHardBlock) return;
+    btn.disabled = true;
+    btn.textContent = '正在放行…';
+    chrome.runtime.sendMessage({ action: 'allowDomain', domain, minutes: 30 }, (res) => {
+      if (chrome.runtime.lastError || !res || !res.ok) {
+        btn.disabled = false;
+        btn.textContent = '继续访问';
+        document.getElementById('ruleDesc').textContent = '放行失败，请稍后重试';
+        return;
+      }
+      // 放行成功后跳转到目标域名
+      const host = domain.split('/')[0];
+      location.href = /^https?:\/\//i.test(domain) ? domain : `https://${host}`;
+    });
   }
 
   document.getElementById('continueBtn').addEventListener('click', continueAccess);

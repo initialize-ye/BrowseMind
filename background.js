@@ -1,7 +1,7 @@
 // BrowseMind 后台服务 - 负责监听标签页活动和记录浏览数据
 
-import { WebsiteClassifier, _toLocalDate } from './dataProcessor.js';
-import { DataSync, getPreferences } from './dataSync.js';
+import { WebsiteClassifier, _toLocalDate, isTrackableTabUrl, STORAGE_QUOTA_BYTES, BACKUP_MAX_SNAPSHOTS, BACKUP_BUDGET_BYTES, BACKUP_MIN_INTERVAL_MS, BACKUP_CHANGE_THRESHOLD, QUOTA_WARN_RATIO, QUOTA_CRITICAL_RATIO, estimateJsonBytes, sanitizeBrowsingRecords, buildBackupSnapshot, verifyBackupSnapshot, shouldCreateBackup, planBackupRetention, computeStorageLevel, mergeBrowsingRecords } from './dataProcessor.js';
+import { DataSync, getPreferences, DEFAULT_PREFERENCES, recordAutoSyncFailure, clearAutoSyncFailure, shouldAutoSyncNow } from './dataSync.js';
 
 const DEBUG = false;
 function log(...args) { if (DEBUG) console.log('[BrowseMind]', ...args); }
@@ -18,13 +18,19 @@ let _prefsCacheTime = 0;
 async function getCachedPreferences() {
   const now = Date.now();
   if (_prefsCache && now - _prefsCacheTime < 5000) return _prefsCache;
-  _prefsCache = await getPreferences();
-  _prefsCacheTime = now;
-  return _prefsCache;
+  try {
+    _prefsCache = await getPreferences();
+    _prefsCacheTime = now;
+    return _prefsCache;
+  } catch (e) {
+    console.warn('getCachedPreferences failed:', e);
+    _prefsCache = null;
+    _prefsCacheTime = 0;
+    return { minVisitDurationSeconds: 3, interventionsEnabled: false, blackholeThresholdMinutes: 30, focusDurations: '25,45,60', focusLockEnabled: true, notificationsEnabled: true };
+  }
 }
 
-// WebsiteClassifier 缓存（overrides/feedback 不变时复用实例）
-let _classifierCache = null;
+// WebsiteClassifier 缓存（overrides/feedback 不变时复用实例）let _classifierCache = null;
 let _classifierKey = '';
 function getCachedClassifier(overrides = {}, feedback = {}) {
   const key = JSON.stringify(overrides) + '|' + JSON.stringify(feedback);
@@ -76,6 +82,8 @@ chrome.runtime.onInstalled.addListener(async () => {
     await migrateOrCreateRules();
     collectHistoryData();
     createContextMenus();
+    // 安装/升级后立刻留一份备份基线
+    createBackup('install').catch(e => console.warn('安装后备份失败:', e));
   } catch (e) {
     console.warn('onInstalled 处理失败:', e);
   }
@@ -313,8 +321,11 @@ chrome.tabs.onActivated.addListener(async (activeInfo) => {
         const switchedTab = await chrome.tabs.get(activeInfo.tabId).catch(() => null);
         const domain = switchedTab?.url ? _extractDomain(switchedTab.url) : '';
         recordFocusInterruption(domain);
-        await chrome.tabs.update(_focusSession.focusTabId, { active: true }).catch(() => {});
-        await showNotification('warning', '专注中！已切回倒计时页面');
+        const prefs = await getCachedPreferences();
+        if (prefs.focusLockEnabled !== false) {
+          await chrome.tabs.update(_focusSession.focusTabId, { active: true }).catch(() => {});
+          await showNotification('warning', '专注中！已切回倒计时页面');
+        }
         return;
       }
     }
@@ -359,8 +370,11 @@ chrome.windows.onFocusChanged.addListener(async (windowId) => {
           if (!isFocusPage) {
             const domain = tab.url ? _extractDomain(tab.url) : '';
             recordFocusInterruption(domain);
-            await chrome.tabs.update(_focusSession.focusTabId, { active: true }).catch(() => {});
-            await showNotification('warning', '专注中！已切回倒计时页面');
+            const prefs = await getCachedPreferences();
+            if (prefs.focusLockEnabled !== false) {
+              await chrome.tabs.update(_focusSession.focusTabId, { active: true }).catch(() => {});
+              await showNotification('warning', '专注中！已切回倒计时页面');
+            }
             return;
           }
         }
@@ -377,6 +391,7 @@ chrome.windows.onFocusChanged.addListener(async (windowId) => {
 // 开始追踪标签页
 function startTrackingTab(tab) {
   if (!tab.url || tab.url.startsWith('chrome://')) return;
+  if (!isTrackableTabUrl(tab.url)) return; // 扩展自身页面不追踪
 
   _activeTab = {
     tabId: tab.id,
@@ -393,15 +408,20 @@ async function checkTabIntervention(tab, ctx) {
     if (!tab.url || tab.url.startsWith('chrome://')) return;
     const preferences = ctx?.preferences || await getPreferences();
     if (!preferences.interventionsEnabled) return;
-    const overrides = ctx?.classificationOverrides ?? (await chrome.storage.local.get('classificationOverrides')).classificationOverrides ?? {};
-    const feedback = ctx?.classificationFeedback ?? (await chrome.storage.local.get('classificationFeedback')).classificationFeedback ?? {};
+    // Single combined storage read instead of 3 separate reads
+    const stored = ctx?.classificationOverrides != null
+      ? { classificationOverrides: ctx.classificationOverrides, classificationFeedback: ctx.classificationFeedback }
+      : await chrome.storage.local.get(['classificationOverrides', 'classificationFeedback', 'interventionResponseLog']);
+    const overrides = stored.classificationOverrides ?? {};
+    const feedback = stored.classificationFeedback ?? {};
     const classifier = getCachedClassifier(overrides, feedback);
-    const domain = WebsiteClassifier.normalizeDomain(new URL(tab.url).hostname);
+    let domain;
+    try { domain = WebsiteClassifier.normalizeDomain(new URL(tab.url).hostname); } catch { return; }
     const category = classifier.classify(domain, tab.title || '', tab.url);
 
     // 自适应阈值：用户切换到非娱乐站点 = 回应了之前的干预
     if (category !== 'entertainment' && category !== 'social') {
-      const { interventionResponseLog = [] } = await chrome.storage.local.get('interventionResponseLog');
+      const interventionResponseLog = stored.interventionResponseLog || [];
       const unanswered = interventionResponseLog.filter(r => r.responded === false);
       if (unanswered.length > 0) {
         const fiveMinAgo = Date.now() - 5 * 60 * 1000;
@@ -424,8 +444,11 @@ async function saveTabDuration(ctx) {
   const duration = Math.floor((Date.now() - _activeTab.startTime) / 1000); // 秒
   if (duration < preferences.minVisitDurationSeconds) return;
 
-  const overrides = ctx?.classificationOverrides ?? (await chrome.storage.local.get('classificationOverrides')).classificationOverrides ?? {};
-  const feedback = ctx?.classificationFeedback ?? (await chrome.storage.local.get('classificationFeedback')).classificationFeedback ?? {};
+  const stored = ctx?.classificationOverrides != null
+    ? { classificationOverrides: ctx.classificationOverrides, classificationFeedback: ctx.classificationFeedback }
+    : await chrome.storage.local.get(['classificationOverrides', 'classificationFeedback']);
+  const overrides = stored.classificationOverrides ?? {};
+  const feedback = stored.classificationFeedback ?? {};
   const classifier = getCachedClassifier(overrides, feedback);
   let domain = null;
   try { domain = WebsiteClassifier.normalizeDomain(new URL(_activeTab.url).hostname); } catch {}
@@ -466,6 +489,8 @@ async function ensureRecordCache(browsingData) {
 // 写入缓冲：批量合并多次写入为一次 storage.set
 let _pendingRecords = [];
 let _flushTimer = null;
+let _flushRetryCount = 0;
+const FLUSH_MAX_RETRIES = 5;
 
 async function addBrowsingRecord(record) {
   await ensureRecordCache(null);
@@ -491,19 +516,49 @@ async function flushPendingRecords() {
   const toFlush = _pendingRecords;
   _pendingRecords = [];
   try {
-    const { browsingData = [] } = await chrome.storage.local.get('browsingData');
-    browsingData.push(...toFlush);
-    // 硬上限：超出时丢弃最旧的记录
-    if (browsingData.length > MAX_RECORDS) {
-      browsingData.splice(0, browsingData.length - MAX_RECORDS);
+    const { browsingData } = await chrome.storage.local.get('browsingData');
+    const base = Array.isArray(browsingData) ? browsingData : [];
+    if (!Array.isArray(browsingData)) {
+      // 主数据结构损坏：不阻塞本次写入，交给完整性检查尝试从备份恢复
+      console.error('browsingData 不是数组，触发完整性检查');
+      updateDataHealth({ lastCorruptAt: Date.now(), lastCorruptReason: 'browsingData_not_array' }).catch(() => {});
+      ensureDataIntegrity('flush').catch(e => console.warn('完整性检查失败:', e));
     }
-    await chrome.storage.local.set({ browsingData });
+    base.push(...toFlush);
+    // 硬上限：超出时丢弃最旧的记录（必须告知用户）
+    if (base.length > MAX_RECORDS) {
+      const dropped = base.length - MAX_RECORDS;
+      base.splice(0, dropped);
+      recordDataLoss(dropped, 'max_records').catch(e => console.warn('记录丢失状态写入失败:', e));
+    }
+    // 写入前容量预检（低频：最多每分钟一次）
+    if (Date.now() - _lastQuotaCheckAt > QUOTA_CHECK_INTERVAL_MS) {
+      _lastQuotaCheckAt = Date.now();
+      checkStorageQuota().catch(e => console.warn('配额预检失败:', e));
+    }
+    await chrome.storage.local.set({ browsingData: base });
+    _flushRetryCount = 0;
   } catch (e) {
     // 存储写入失败（如 QUOTA_BYTES 超限），将记录推回缓冲区等待重试
     _pendingRecords.unshift(...toFlush);
-    if (_pendingRecords.length && !_flushTimer) {
-      // 延迟重试，避免紧密循环
-      _flushTimer = setTimeout(flushPendingRecords, 5000);
+    _flushRetryCount++;
+    const isQuota = /quota/i.test(String(e && e.message));
+    if (isQuota) {
+      // 优雅降级：先释放备份占用空间，为主数据让路
+      await pruneBackupsForSpace().catch(() => 0);
+      updateDataHealth({ lastQuotaErrorAt: Date.now() }).catch(() => {});
+    }
+    if (_pendingRecords.length && !_flushTimer && _flushRetryCount <= FLUSH_MAX_RETRIES) {
+      const delay = Math.min(5000 * _flushRetryCount, 60000);
+      _flushTimer = setTimeout(flushPendingRecords, delay);
+    } else if (_flushRetryCount > FLUSH_MAX_RETRIES) {
+      // 重试超限：记录丢失并通知用户（不再静默丢弃）
+      const lost = _pendingRecords.length;
+      console.error('存储写入重试次数超限，丢弃待写入记录:', lost);
+      _pendingRecords = [];
+      _flushRetryCount = 0;
+      await recordDataLoss(lost, isQuota ? 'storage_quota' : 'storage_write_failed')
+        .catch(err => console.error('记录丢失状态写入失败:', err));
     }
     console.warn('存储写入失败，已回退记录:', e.message);
     return;
@@ -511,6 +566,324 @@ async function flushPendingRecords() {
   // If new records arrived while we were writing, schedule another flush
   if (_pendingRecords.length && !_flushTimer) {
     _flushTimer = setTimeout(flushPendingRecords, 50);
+  }
+}
+
+// ==================== 数据可靠性：完整性 / 备份 / 恢复 / 健康状态 ====================
+// 设计目标：本地浏览数据永不意外丢失。
+//  - 写入前预检配额，接近上限时告警 + 释放备份空间，而不是静默丢弃
+//  - 任何丢弃路径都必须写入 dataHealth 并通知用户
+//  - 自动备份最多 3 份快照，总预算 2MB（压缩存储 + 校验和）
+//  - 主数据损坏时自动从最新有效备份合并恢复；空数据只告警，由用户手动恢复
+
+const BACKUP_KEY = 'browsingDataBackup';
+const HEALTH_KEY = 'dataHealth';
+const QUOTA_CHECK_INTERVAL_MS = 60 * 1000;
+const INTEGRITY_CHECK_INTERVAL_MS = 60 * 60 * 1000; // 完整性检查最多每小时一次（alarm 已在跑）
+const LOSS_NOTIFY_INTERVAL_MS = 60 * 60 * 1000; // 丢失通知最多每小时一次
+const QUOTA_NOTIFY_INTERVAL_MS = 6 * 60 * 60 * 1000;
+const LOSS_REASON_TEXT = {
+  max_records: '超出 10000 条上限，已淘汰最旧记录',
+  storage_quota: '本地存储空间已满',
+  storage_write_failed: '存储写入失败'
+};
+
+let _lastQuotaCheckAt = 0;
+
+/**
+ * 读取当前存储占用（优先用浏览器实测值，缺失时退化为 JSON 估算）
+ */
+async function getStorageUsage() {
+  try {
+    if (typeof chrome.storage.local.getBytesInUse === 'function') {
+      const bytes = await chrome.storage.local.getBytesInUse(null);
+      if (typeof bytes === 'number' && Number.isFinite(bytes)) return bytes;
+    }
+  } catch (e) {
+    console.warn('getBytesInUse 失败，改用估算:', e);
+  }
+  try {
+    return estimateJsonBytes(await chrome.storage.local.get(null));
+  } catch { return 0; }
+}
+
+/**
+ * 增量更新持久化的数据健康状态（体积很小，配额紧张时也能写入）
+ */
+async function updateDataHealth(patch) {
+  try {
+    const stored = await chrome.storage.local.get(HEALTH_KEY);
+    const prev = (stored && typeof stored[HEALTH_KEY] === 'object' && stored[HEALTH_KEY]) || {};
+    const next = { ...prev, ...patch, updatedAt: Date.now() };
+    await chrome.storage.local.set({ [HEALTH_KEY]: next });
+    return next;
+  } catch (e) {
+    console.warn('更新数据健康状态失败:', e);
+    return null;
+  }
+}
+
+/**
+ * 记录数据丢失并（限频）通知用户
+ */
+async function recordDataLoss(count, reason) {
+  const lost = Number(count) || 0;
+  if (lost <= 0) return;
+  const now = Date.now();
+  const stored = await chrome.storage.local.get(HEALTH_KEY);
+  const prev = (stored && typeof stored[HEALTH_KEY] === 'object' && stored[HEALTH_KEY]) || {};
+  const next = {
+    ...prev,
+    lostRecords: (Number(prev.lostRecords) || 0) + lost,
+    lastLossAt: now,
+    lastLossCount: lost,
+    lossReason: reason,
+    updatedAt: now
+  };
+  if (now - (Number(prev.lastLossNotifyAt) || 0) >= LOSS_NOTIFY_INTERVAL_MS) {
+    next.lastLossNotifyAt = now;
+    await chrome.storage.local.set({ [HEALTH_KEY]: next });
+    const why = LOSS_REASON_TEXT[reason] || reason;
+    await showNotification('warning', `有 ${lost} 条浏览记录未能保存（原因：${why}）。可在仪表盘「插件操作 → 数据健康与备份」查看。`);
+  } else {
+    await chrome.storage.local.set({ [HEALTH_KEY]: next });
+  }
+}
+
+/**
+ * 配额预检：接近上限时告警，critical 时主动释放备份空间
+ */
+async function checkStorageQuota() {
+  const usage = await getStorageUsage();
+  const level = computeStorageLevel(usage, STORAGE_QUOTA_BYTES);
+  if (level === 'ok') return { level, usage };
+  const now = Date.now();
+  const stored = await chrome.storage.local.get(HEALTH_KEY);
+  const prev = (stored && typeof stored[HEALTH_KEY] === 'object' && stored[HEALTH_KEY]) || {};
+  if (now - (Number(prev.lastQuotaWarnAt) || 0) < QUOTA_NOTIFY_INTERVAL_MS) {
+    return { level, usage, throttled: true };
+  }
+  await updateDataHealth({ lastQuotaWarnAt: now, quotaLevel: level, quotaUsageAtWarn: usage });
+  const pct = Math.round(usage / STORAGE_QUOTA_BYTES * 100);
+  if (level === 'critical') {
+    const freed = await pruneBackupsForSpace().catch(() => 0);
+    await showNotification('warning', `本地存储已用 ${pct}%（上限 10MB）${freed ? `，已清理 ${Math.round(freed / 1024)}KB 旧备份` : ''}。请尽快在仪表盘导出数据备份。`);
+  } else {
+    await showNotification('warning', `本地存储已用 ${pct}%（上限 10MB），建议在仪表盘导出一次数据备份。`);
+  }
+  return { level, usage };
+}
+
+/**
+ * 为主数据腾空间：只保留最新一份备份
+ * @returns {number} 释放的字节数（估算）
+ */
+async function pruneBackupsForSpace() {
+  const stored = await chrome.storage.local.get(BACKUP_KEY);
+  const list = Array.isArray(stored[BACKUP_KEY]) ? stored[BACKUP_KEY] : [];
+  if (list.length <= 1) return 0;
+  const plan = planBackupRetention(list, 1, BACKUP_BUDGET_BYTES);
+  const before = list.reduce((sum, s) => sum + (Number(s && s.bytes) || 0), 0);
+  await chrome.storage.local.set({ [BACKUP_KEY]: plan.keep });
+  return Math.max(0, before - plan.totalBytes);
+}
+
+/**
+ * 创建一份 browsingData 快照备份（默认带防抖；force=true 时立即备份）
+ */
+async function createBackup(reason = 'manual', opts = {}) {
+  try {
+    const stored = await chrome.storage.local.get(['browsingData', BACKUP_KEY]);
+    const records = Array.isArray(stored.browsingData) ? stored.browsingData : [];
+    const list = Array.isArray(stored[BACKUP_KEY]) ? stored[BACKUP_KEY] : [];
+    if (!records.length) return { ok: false, error: '没有可备份的数据' };
+
+    const newest = list.reduce((best, s) => ((s && (s.createdAt || 0) > (best ? best.createdAt || 0 : 0)) ? s : best), null);
+    const decision = shouldCreateBackup({
+      hasBackup: !!newest,
+      lastBackupAt: newest ? newest.createdAt : 0,
+      lastBackupCount: newest ? newest.count : 0,
+      currentCount: records.length
+    }, Date.now(), opts);
+    if (!opts.force && !decision.should) return { ok: true, skipped: true, reason: decision.reason };
+
+    const snapshot = buildBackupSnapshot(records, Date.now());
+    const plan = planBackupRetention([snapshot, ...list], BACKUP_MAX_SNAPSHOTS, BACKUP_BUDGET_BYTES);
+
+    // 配额预检：备份不得把主数据挤到无法写入
+    const usage = await getStorageUsage();
+    const existingBytes = list.reduce((sum, s) => sum + (Number(s && s.bytes) || 0), 0);
+    const projected = usage - existingBytes + plan.totalBytes;
+    if (projected > STORAGE_QUOTA_BYTES * QUOTA_CRITICAL_RATIO) {
+      await updateDataHealth({ lastBackupSkipAt: Date.now(), lastBackupSkipReason: 'quota' });
+      return { ok: false, error: '存储空间不足，已跳过备份', reason: 'quota' };
+    }
+
+    await chrome.storage.local.set({ [BACKUP_KEY]: plan.keep });
+    await updateDataHealth({ lastBackupAt: snapshot.createdAt, lastBackupCount: snapshot.count, lastBackupReason: reason });
+    log(`备份完成：${snapshot.count} 条 / ${snapshot.bytes} 字节，保留 ${plan.keep.length} 份（${reason}）`);
+    return {
+      ok: true,
+      createdAt: snapshot.createdAt,
+      count: snapshot.count,
+      bytes: snapshot.bytes,
+      kept: plan.keep.length,
+      dropped: plan.drop.length
+    };
+  } catch (e) {
+    console.warn('创建备份失败:', e);
+    await updateDataHealth({ lastBackupErrorAt: Date.now(), lastBackupError: String(e && e.message) });
+    return { ok: false, error: String(e && e.message) };
+  }
+}
+
+/**
+ * 从备份恢复（合并式：只补齐缺失记录，绝不覆盖已有数据）
+ * @param {{index?:number, reason?:string}} [opts] index>=0 时指定第几份（0=最新）
+ */
+async function restoreFromBackup(opts = {}) {
+  const index = Number.isInteger(opts.index) ? opts.index : -1;
+  const reason = opts.reason || 'manual';
+  try {
+    const stored = await chrome.storage.local.get(['browsingData', BACKUP_KEY]);
+    const current = Array.isArray(stored.browsingData) ? stored.browsingData : [];
+    const list = (Array.isArray(stored[BACKUP_KEY]) ? stored[BACKUP_KEY] : [])
+      .filter(s => s && typeof s === 'object')
+      .slice()
+      .sort((a, b) => (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0));
+    if (!list.length) return { ok: false, error: '没有可用备份' };
+
+    const candidates = (index >= 0 && list[index]) ? [list[index]] : list;
+    let lastFailure = 'unknown';
+    for (const snapshot of candidates) {
+      const verified = verifyBackupSnapshot(snapshot);
+      if (!verified.ok) { lastFailure = verified.reason; continue; }
+      const sanitized = sanitizeBrowsingRecords(verified.records);
+      const merged = mergeBrowsingRecords(current, sanitized.records);
+      await chrome.storage.local.set({ browsingData: merged.records });
+      _recentRecordKeys = null; // 去重缓存需按恢复后的数据重建
+      await updateDataHealth({
+        restoredAt: Date.now(),
+        restoredReason: reason,
+        restoredFrom: snapshot.createdAt,
+        restoredCount: sanitized.records.length,
+        restoredAdded: merged.added
+      });
+      log(`已从备份恢复：${sanitized.records.length} 条（新增 ${merged.added}，跳过 ${merged.skipped}）`);
+      return {
+        ok: true,
+        restoredCount: sanitized.records.length,
+        added: merged.added,
+        skipped: merged.skipped,
+        dropped: sanitized.dropped,
+        from: snapshot.createdAt
+      };
+    }
+    await updateDataHealth({ lastRestoreErrorAt: Date.now(), lastRestoreError: lastFailure });
+    return { ok: false, error: `备份校验失败（${lastFailure}）` };
+  } catch (e) {
+    console.warn('从备份恢复失败:', e);
+    return { ok: false, error: String(e && e.message) };
+  }
+}
+
+/**
+ * 完整性检查：识别损坏数据 → 修复/隔离；严重损坏 → 自动从备份恢复。
+ * 空数据不做自动恢复（可能是用户主动清空），只标记待恢复。
+ */
+async function ensureDataIntegrity(reason = 'startup') {
+  try {
+    await updateDataHealth({ lastIntegrityCheckAt: Date.now() });
+    const stored = await chrome.storage.local.get(['browsingData', BACKUP_KEY]);
+    const browsingData = stored.browsingData;
+    const hasBackup = Array.isArray(stored[BACKUP_KEY]) && stored[BACKUP_KEY].length > 0;
+
+    if (!Array.isArray(browsingData)) {
+      await updateDataHealth({ lastCorruptAt: Date.now(), lastCorruptReason: 'browsingData_not_array' });
+      const restored = await restoreFromBackup({ reason: `auto:${reason}:not_array` });
+      return { ok: restored.ok, action: 'restored', detail: restored };
+    }
+
+    if (browsingData.length === 0) {
+      if (hasBackup) {
+        await updateDataHealth({ restoreAvailable: true, emptyDetectedAt: Date.now() });
+        return { ok: true, action: 'empty_with_backup' };
+      }
+      return { ok: true, action: 'empty' };
+    }
+
+    const result = sanitizeBrowsingRecords(browsingData);
+    if (result.records.length === 0) {
+      // 全部记录都无效 → 判定为损坏，自动恢复
+      await updateDataHealth({ lastCorruptAt: Date.now(), lastCorruptReason: 'all_records_invalid' });
+      const restored = await restoreFromBackup({ reason: `auto:${reason}:all_invalid` });
+      return { ok: restored.ok, action: 'restored', detail: restored };
+    }
+
+    if (result.dropped > 0 || result.repaired > 0) {
+      await chrome.storage.local.set({ browsingData: result.records });
+      _recentRecordKeys = null;
+      await updateDataHealth({
+        lastCorruptAt: Date.now(),
+        lastCorruptReason: reason,
+        corruptedDropped: result.dropped,
+        corruptedRepaired: result.repaired
+      });
+      await showNotification('warning', `检测到 ${result.dropped} 条损坏记录已隔离，${result.repaired} 条已自动修复。`);
+      return { ok: true, action: 'sanitized', dropped: result.dropped, repaired: result.repaired };
+    }
+    return { ok: true, action: 'clean' };
+  } catch (e) {
+    console.warn('完整性检查失败:', e);
+    return { ok: false, action: 'error', error: String(e && e.message) };
+  }
+}
+
+/**
+ * 可查询的数据健康状态（供 popup/dashboard 展示）
+ */
+async function getDataHealth() {
+  try {
+    const stored = await chrome.storage.local.get(['browsingData', BACKUP_KEY, HEALTH_KEY]);
+    const records = Array.isArray(stored.browsingData) ? stored.browsingData : [];
+    const list = Array.isArray(stored[BACKUP_KEY]) ? stored[BACKUP_KEY] : [];
+    const health = (stored[HEALTH_KEY] && typeof stored[HEALTH_KEY] === 'object') ? stored[HEALTH_KEY] : {};
+    const usage = await getStorageUsage();
+    const level = computeStorageLevel(usage, STORAGE_QUOTA_BYTES);
+    const backups = list
+      .filter(s => s && typeof s === 'object')
+      .map(s => {
+        const v = verifyBackupSnapshot(s);
+        return { createdAt: Number(s.createdAt) || 0, count: Number(s.count) || 0, bytes: Number(s.bytes) || 0, ok: v.ok, reason: v.reason };
+      })
+      .sort((a, b) => b.createdAt - a.createdAt);
+    const lostRecords = Number(health.lostRecords) || 0;
+    return {
+      ok: true,
+      recordCount: records.length,
+      bytesInUse: usage,
+      quotaBytes: STORAGE_QUOTA_BYTES,
+      usageRatio: STORAGE_QUOTA_BYTES > 0 ? usage / STORAGE_QUOTA_BYTES : 0,
+      level,
+      backupCount: backups.length,
+      lastBackupAt: backups.length ? backups[0].createdAt : 0,
+      backups,
+      invalidBackups: backups.filter(b => !b.ok).length,
+      lostRecords,
+      lastLossAt: Number(health.lastLossAt) || 0,
+      lastLossCount: Number(health.lastLossCount) || 0,
+      lossReason: health.lossReason || '',
+      lossReasonText: LOSS_REASON_TEXT[health.lossReason] || health.lossReason || '',
+      corruptedDropped: Number(health.corruptedDropped) || 0,
+      corruptedRepaired: Number(health.corruptedRepaired) || 0,
+      lastCorruptAt: Number(health.lastCorruptAt) || 0,
+      restoredAt: Number(health.restoredAt) || 0,
+      restoredReason: health.restoredReason || '',
+      restoreAvailable: !!health.restoreAvailable,
+      hasIssue: lostRecords > 0 || level !== 'ok' || backups.some(b => !b.ok) || !!health.restoreAvailable
+    };
+  } catch (e) {
+    return { ok: false, error: String(e && e.message) };
   }
 }
 
@@ -602,7 +975,7 @@ chrome.storage.local.get('_activeFocusSession').then(async ({ _activeFocusSessio
     chrome.action.setBadgeBackgroundColor({ color: '#6366f1' });
     log('已恢复专注会话状态');
   }
-});
+}).catch(e => console.error('focus session restore failed:', e));
 
 // 恢复活跃标签状态（service worker 重启后，先刷新已积累的停留时间）
 chrome.storage.local.get('_activeTab').then(async ({ _activeTab: t }) => {
@@ -628,7 +1001,7 @@ chrome.storage.local.get('_activeTab').then(async ({ _activeTab: t }) => {
     _activeTab = { ...t, startTime: now };
     log('已恢复活跃标签状态，已刷新停留时间');
   }
-});
+}).catch(e => console.error('active tab restore failed:', e));
 
 // ==================== 专注会话 ====================
 
@@ -734,12 +1107,31 @@ syncDynamicRules().catch(e => console.warn('syncDynamicRules init failed:', e));
 // 每日摘要检查（每小时）
 chrome.alarms.create('dailySummary', { periodInMinutes: 60 });
 
+// 数据可靠性：每小时检查完整性 + 按需自动备份（防抖在 createBackup 内部）
+chrome.alarms.create('autoBackup', { periodInMinutes: 60 });
+
+// Service worker 启动时做一次完整性检查（只修复/恢复，不改动正常数据）。
+// 先读体积很小的 dataHealth 做节流，避免每次 SW 唤醒都全量读取 browsingData。
+async function maybeRunStartupIntegrity() {
+  try {
+    const stored = await chrome.storage.local.get(HEALTH_KEY);
+    const health = (stored && typeof stored[HEALTH_KEY] === 'object' && stored[HEALTH_KEY]) || {};
+    if (Date.now() - (Number(health.lastIntegrityCheckAt) || 0) < INTEGRITY_CHECK_INTERVAL_MS) return;
+    await ensureDataIntegrity('startup');
+  } catch (e) {
+    console.warn('启动完整性检查失败:', e);
+  }
+}
+maybeRunStartupIntegrity();
+
 async function cleanOldData() {
   const preferences = await getPreferences();
   const { browsingData = [] } = await chrome.storage.local.get('browsingData');
   const retentionStart = Date.now() - preferences.dataRetentionDays * 24 * 60 * 60 * 1000;
   const filtered = browsingData.filter(r => r.visitTime > retentionStart);
   if (filtered.length !== browsingData.length) {
+    // 清理前先留一份备份，避免保留期调整导致数据不可挽回
+    await createBackup('before-clean').catch(e => console.warn('清理前备份失败:', e));
     await chrome.storage.local.set({ browsingData: filtered });
     log(`清理旧数据：${browsingData.length - filtered.length} 条已移除`);
     // 重置去重缓存，避免已清理记录的 key 阻止重新记录
@@ -802,6 +1194,9 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
       showNotification('info', '专注会话完成！你做到了。').catch(e => console.error('showNotification failed:', e));
     } else if (alarm.name === 'dailySummary') {
       checkDailySummary().catch(e => console.error('dailySummary failed:', e));
+    } else if (alarm.name === 'autoBackup') {
+      ensureDataIntegrity('alarm').catch(e => console.error('integrity check failed:', e));
+      createBackup('alarm').catch(e => console.error('autoBackup failed:', e));
     } else if (alarm.name === 'clearBadge') {
       chrome.action.setBadgeText({ text: '' });
     }
@@ -855,7 +1250,7 @@ async function showNotification(type, message) {
     const priority = preferences.notificationSound === false ? 1 : 2;
     const notificationId = await chrome.notifications.create({
       type: 'basic',
-      iconUrl: 'icons/icon128.png',
+      iconUrl: chrome.runtime.getURL('icons/icon128.png'),
       title: title,
       message: message,
       priority
@@ -867,7 +1262,7 @@ async function showNotification(type, message) {
       const { notificationHistory = '' } = await chrome.storage.local.get('notificationHistory');
       const lines = notificationHistory ? notificationHistory.split('\n') : [];
       lines.push(`${Date.now()}|${type}|${message}`);
-      while (lines.length > 50) lines.shift();
+      if (lines.length > 50) lines.splice(0, lines.length - 50);
       await chrome.storage.local.set({ notificationHistory: lines.join('\n') });
     } catch (e) {
       console.warn('写入通知历史失败:', e);
@@ -905,6 +1300,13 @@ async function scheduleAutoSync() {
 // 后台同步 — 防并发 + 最小间隔保护（source 标识调用来源，用于日志）
 async function syncLocalDataInBackground(source) {
   if (_isAutoSyncing) return;
+
+  // 退避守卫：后端连续失败时拉长重试间隔（60s 起指数、30min 封顶），
+  // 避免对着不可达的服务器反复探测消耗电量。手动触发（manual）不受限。
+  if (source !== 'manual' && !(await shouldAutoSyncNow())) {
+    return;
+  }
+
   _isAutoSyncing = true;
 
   try {
@@ -920,11 +1322,17 @@ async function syncLocalDataInBackground(source) {
 
     const dataSync = await getDataSync();
     const isConnected = await dataSync.checkConnection();
-    if (!isConnected) return;
+    if (!isConnected) {
+      // 连不上也算一次失败，进入退避
+      await recordAutoSyncFailure();
+      return;
+    }
 
     const result = await dataSync.syncLocalData();
+    await clearAutoSyncFailure();
     log('后台自动同步完成:', source, result.message || '成功');
   } catch (error) {
+    await recordAutoSyncFailure();
     console.error('后台自动同步失败:', source, error);
   } finally {
     _isAutoSyncing = false;
@@ -1005,17 +1413,23 @@ async function evaluateRules(domain, category) {
       // 连续浏览时长
       if (cond.category && cond.category !== category) continue;
       const cutoff = now - cond.value * 1000;
-      const recent = browsingData.filter(r => r.visitTime > cutoff);
-      const totalDur = recent.reduce((s, r) => s + (r.duration || 0), 0);
+      let totalDur = 0;
+      for (const r of browsingData) {
+        if (r.visitTime > cutoff) totalDur += r.duration || 0;
+      }
       if (totalDur >= cond.value) triggered = true;
       currentDuration = totalDur;
     }
 
     if (!triggered) continue;
 
-    // 冷却检查：limit/goal 类型用 lastTriggered，domain_block 类型用 30 分钟默认
-    const cooldownMs = rule.type === 'domain_block' ? 30 * 60 * 1000 : (rule.action?.cooldownMinutes || 30) * 60 * 1000;
-    if (rule.lastTriggered && now - rule.lastTriggered < cooldownMs) continue;
+    // 冷却检查：仅用于「提醒」类规则（limit/goal），防止短时间内重复通知。
+    // 阻断类规则（domain_block）不设冷却 —— 阻断必须持续生效，否则冷却期内等于放行。
+    const isBlockRule = rule.type === 'domain_block' || rule.action?.type === 'block';
+    if (!isBlockRule) {
+      const cooldownMs = (rule.action?.cooldownMinutes || 30) * 60 * 1000;
+      if (rule.lastTriggered && now - rule.lastTriggered < cooldownMs) continue;
+    }
 
     // 更新 lastTriggered
     rule.lastTriggered = now;
@@ -1051,9 +1465,10 @@ async function evaluateRules(domain, category) {
     if (actionType === 'block' || actionType === 'cooldown') {
       try {
         const ruleId = rule.id;
-        // 获取当前活动标签并重定向到阻断页
-        const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-        if (tab && tab.url && !tab.url.startsWith('chrome://')) {
+        // 用 lastFocusedWindow 而非 currentWindow：service worker 中 currentWindow
+        // 语义不可靠（可能指向扩展自身窗口），拿不到用户真实浏览的标签页
+        const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+        if (tab && tab.url && isTrackableTabUrl(tab.url)) {
           const blockedUrl = chrome.runtime.getURL(`blocked.html?ruleId=${ruleId}&domain=${encodeURIComponent(domain)}`);
           await chrome.tabs.update(tab.id, { url: blockedUrl });
         }
@@ -1104,11 +1519,22 @@ async function updateRuleProgress() {
 }
 
 // 将 block/cooldown 类型的域名规则同步到 declarativeNetRequest
+// 注意：临时放行（allowlist）中的域名不生成 DNR 规则，否则用户点击「继续访问」
+// 后会立刻被 DNR 再次重定向回 blocked.html，形成死循环。
 async function syncDynamicRules() {
   try {
     if (!chrome.declarativeNetRequest) return;
     const rules = await _loadRules();
-    const domainRules = rules.filter(r => r.enabled && r.type === 'domain_block' && r.condition?.domain);
+    const { _blockAllowlist = {} } = await chrome.storage.local.get('_blockAllowlist');
+    const now = Date.now();
+
+    // 过滤掉已放行（且未过期）的域名
+    const domainRules = rules.filter(r => {
+      if (!r.enabled || r.type !== 'domain_block' || !r.condition?.domain) return false;
+      const until = _blockAllowlist[r.condition.domain];
+      if (until && until > now) return false; // 放行期内不阻断
+      return true;
+    });
     const blockedUrl = chrome.runtime.getURL('blocked.html');
 
     // 构建 dynamic rules
@@ -1127,6 +1553,23 @@ async function syncDynamicRules() {
   } catch (e) {
     console.warn('同步动态阻断规则失败:', e);
   }
+}
+
+// 临时放行某个域名（cooldown 倒计时结束后用户选择继续访问时调用）
+// minutes 后自动恢复阻断；返回实际放行截止时间戳
+async function allowDomainTemporarily(domain, minutes = 30) {
+  if (!domain) return 0;
+  const { _blockAllowlist = {} } = await chrome.storage.local.get('_blockAllowlist');
+  const now = Date.now();
+  // 清理过期条目，避免存储无限增长
+  for (const [d, until] of Object.entries(_blockAllowlist)) {
+    if (!until || until <= now) delete _blockAllowlist[d];
+  }
+  const until = now + minutes * 60 * 1000;
+  _blockAllowlist[domain] = until;
+  await chrome.storage.local.set({ _blockAllowlist });
+  await syncDynamicRules();
+  return until;
 }
 
 // 监听浏览记录变化，实时更新规则进度与自动同步
@@ -1168,7 +1611,67 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   } else if (msg.action === 'closeTab') {
     chrome.tabs.remove(msg.tabId).catch(() => {});
     sendResponse({ ok: true });
+  } else if (msg.action === 'allowDomain') {
+    // blocked.html 的「继续访问」：临时放行该域名，避免 DNR 立刻再次拦截形成死循环
+    allowDomainTemporarily(msg.domain, msg.minutes || 30)
+      .then(until => sendResponse({ ok: true, until }))
+      .catch(e => sendResponse({ ok: false, error: e.message }));
+    return true;
+  } else if (msg.action === 'getDataHealth') {
+    // 数据健康状态（记录数 / 占用 / 丢失 / 备份）
+    getDataHealth()
+      .then(health => sendResponse(health))
+      .catch(e => sendResponse({ ok: false, error: e.message }));
+    return true;
+  } else if (msg.action === 'createBackup') {
+    createBackup('manual', { force: true })
+      .then(result => sendResponse(result))
+      .catch(e => sendResponse({ ok: false, error: e.message }));
+    return true;
+  } else if (msg.action === 'restoreBackup') {
+    restoreFromBackup({ index: Number.isInteger(msg.index) ? msg.index : -1, reason: 'manual' })
+      .then(result => sendResponse(result))
+      .catch(e => sendResponse({ ok: false, error: e.message }));
+    return true;
   } else {
     sendResponse({ ok: false, error: 'Unknown action: ' + msg.action });
   }
+});
+
+// 点击扩展图标 → 打开 popup 窗口（无 Chrome 内置弹出动画）
+let _popupWindowId = null;
+chrome.action.onClicked.addListener(async () => {
+  // 记录打开 popup 之前用户正在浏览的标签页，供 popup 的「当前站点」栏使用
+  // （popup 是独立窗口，currentWindow 指向 popup 自身，拿不到真实浏览页面）
+  try {
+    const [srcTab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    if (srcTab && isTrackableTabUrl(srcTab.url)) {
+      await chrome.storage.local.set({ _popupSourceTabId: srcTab.id, _popupSourceWindowId: srcTab.windowId });
+    } else {
+      await chrome.storage.local.remove(['_popupSourceTabId', '_popupSourceWindowId']);
+    }
+  } catch (e) {
+    console.warn('记录来源标签页失败:', e);
+  }
+  // 如果已有 popup 窗口，聚焦它
+  if (_popupWindowId !== null) {
+    try {
+      const win = await chrome.windows.get(_popupWindowId);
+      if (win) { await chrome.windows.update(_popupWindowId, { focused: true }); return; }
+    } catch { _popupWindowId = null; }
+  }
+  const win = await chrome.windows.create({
+    url: chrome.runtime.getURL('popup.html'),
+    type: 'popup',
+    width: 430,
+    height: 650,
+    focused: true
+  });
+  _popupWindowId = win.id;
+  chrome.windows.onRemoved.addListener(function onRemoved(windowId) {
+    if (windowId === _popupWindowId) {
+      _popupWindowId = null;
+      chrome.windows.onRemoved.removeListener(onRemoved);
+    }
+  });
 });
