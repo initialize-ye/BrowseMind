@@ -1,40 +1,11 @@
 // BrowseMind Popup 脚本 - 展示浏览数据统计（图表增强版）
 /* global Chart */
 
-import { DataProcessor, WebsiteClassifier, StatisticsAnalyzer, LocalAdvancedAnalyzer, HabitScorer } from './dataProcessor.js';
-import { DataSync, getPreferences, escapeHtml, validateBrowsingData, formatDuration, authFetch } from './dataSync.js';
-import { chartAnimation, todayString, toLocalDate, extractDomain, calculateDailyTrend, getChartPalette, invalidateChartPalette, getChartPaletteWithAlpha, applyAccentColor, getCategoryColors, CATEGORY_MAP, GOAL_TYPE_NAMES, renderBlackholesToContainer } from './shared.js';
+import { DataProcessor, WebsiteClassifier, StatisticsAnalyzer, LocalAdvancedAnalyzer, HabitScorer, isTrackableTabUrl } from './dataProcessor.js';
+import { DataSync, getPreferences, escapeHtml, validateBrowsingData, formatDuration, authFetch, formatDiagnosisText, renderDiagnosisHtml, describeSyncFailure } from './dataSync.js';
+import { chartAnimation, todayString, toLocalDate, extractDomain, calculateDailyTrend, getChartPalette, invalidateChartPalette, getChartPaletteWithAlpha, applyAccentColor, getCategoryColors, CATEGORY_MAP, GOAL_TYPE_NAMES, renderBlackholesToContainer, showConfirm, setupModalFocusTrap, teardownModalFocusTrap, renderAIReport, destroyAIReportChart, setClassifier } from './shared.js';
 
-// 通用确认弹窗（替代原生 confirm）
-function showConfirm(message) {
-  return new Promise(resolve => {
-    const overlay = document.createElement('div');
-    overlay.className = 'modal';
-    overlay.setAttribute('role', 'dialog');
-    overlay.setAttribute('aria-modal', 'true');
-    overlay.setAttribute('aria-label', '确认操作');
-    overlay.style.display = 'flex';
-    overlay.innerHTML = `<div class="modal-content" style="max-width:340px;text-align:center;"><p id="_confirmMsg" style="margin:0 0 16px;font-size:13px;color:var(--text);"></p><div style="display:flex;gap:8px;justify-content:center;"><button class="action-btn" id="_confirmCancel">取消</button><button class="action-btn primary" id="_confirmOk">确定</button></div></div>`;
-    overlay.querySelector('#_confirmMsg').textContent = message;
-    document.body.appendChild(overlay);
-    const cancelBtn = overlay.querySelector('#_confirmCancel');
-    const okBtn = overlay.querySelector('#_confirmOk');
-    const cleanup = (val) => { overlay.remove(); resolve(val); };
-    cancelBtn.addEventListener('click', () => cleanup(false));
-    okBtn.addEventListener('click', () => cleanup(true));
-    overlay.addEventListener('click', (e) => { if (e.target === overlay) cleanup(false); });
-    overlay.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape') cleanup(false);
-      if (e.key === 'Tab') {
-        const focusable = [cancelBtn, okBtn];
-        const idx = focusable.indexOf(document.activeElement);
-        e.preventDefault();
-        focusable[(idx + (e.shiftKey ? -1 : 1) + focusable.length) % focusable.length].focus();
-      }
-    });
-    okBtn.focus();
-  });
-}
+setClassifier(WebsiteClassifier);
 
 let currentChart = null;
 let chartData = null;
@@ -70,6 +41,48 @@ function notifyPopup(type, message, duration = 3000) {
 }
 
 document.addEventListener('DOMContentLoaded', loadData);
+document.addEventListener('DOMContentLoaded', () => { setTimeout(renderDataHealthBanner, 600); });
+
+// 数据健康横幅：仅在出现丢失 / 配额告警 / 待恢复时显示，不改动既有 UI
+async function renderDataHealthBanner() {
+  let health = null;
+  try {
+    health = await new Promise(resolve => {
+      chrome.runtime.sendMessage({ action: 'getDataHealth' }, res => {
+        if (chrome.runtime.lastError) { resolve(null); return; }
+        resolve(res || null);
+      });
+    });
+  } catch { return; }
+  if (!health || !health.ok || !health.hasIssue) return;
+  if (document.getElementById('dataHealthBanner')) return;
+
+  const parts = [];
+  if (health.lostRecords) parts.push(`有 ${health.lostRecords} 条浏览记录未能保存`);
+  if (health.level === 'critical') parts.push('本地存储接近 10MB 上限');
+  else if (health.level === 'warning') parts.push('本地存储已超过 75%');
+  if (health.restoreAvailable) parts.push('主数据为空但存在备份，可在仪表盘恢复');
+  if (health.invalidBackups) parts.push(`${health.invalidBackups} 份备份校验失败`);
+  if (!parts.length) return;
+
+  const banner = document.createElement('div');
+  banner.id = 'dataHealthBanner';
+  banner.setAttribute('role', 'status');
+  banner.style.cssText = 'margin:8px;padding:8px 10px;border-radius:8px;font-size:12px;line-height:1.5;background:var(--red);color:#fff;cursor:pointer;';
+  banner.textContent = `⚠ ${parts.join('；')}。点击打开仪表盘查看「数据健康与备份」。`;
+  banner.addEventListener('click', () => { openDashboard(); });
+  document.body.prepend(banner);
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    if (_popupFocusTimer) { clearTimeout(_popupFocusTimer); _popupFocusTimer = null; }
+    if (_siteTrackerTimer) { clearInterval(_siteTrackerTimer); _siteTrackerTimer = null; }
+  } else {
+    loadFocusStatus();
+    updateCurrentSite();
+    _siteTrackerTimer = setInterval(updateCurrentSite, 5000);
+  }
+});
 document.getElementById('refreshBtn').addEventListener('click', loadData);
 document.getElementById('syncBtn').addEventListener('click', syncToCloud);
 document.getElementById('aiAnalysisBtn').addEventListener('click', showAIAnalysis);
@@ -143,6 +156,7 @@ async function showFocusPicker() {
 function closeFocusModal() {
   const modal = document.getElementById('focusDurationModal');
   modal.style.display = 'none';
+  teardownModalFocusTrap(modal);
   document.getElementById('focusBtn').dataset.picking = '';
   document.getElementById('focusBtn').textContent = '专注';
 }
@@ -209,35 +223,86 @@ async function loadFocusStatus() {
 
 // 当前站点追踪
 let _siteTrackerTimer = null;
-function updateCurrentSite() {
-  chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-    if (chrome.runtime.lastError) return;
-    const bar = document.getElementById('currentSiteBar');
-    const nameEl = document.getElementById('currentSiteName');
-    const timeEl = document.getElementById('currentSiteTime');
-    if (!bar || !tabs || !tabs[0] || !tabs[0].url) {
-      if (bar) bar.style.display = 'none';
-      return;
-    }
-    const tab = tabs[0];
-    try {
-      const url = new URL(tab.url);
-      if (url.protocol === 'chrome:' || url.protocol === 'chrome-extension:') {
-        bar.style.display = 'none';
-        return;
-      }
-      const domain = url.hostname.replace(/^www\./, '');
-      nameEl.textContent = domain;
-      bar.style.display = 'flex';
 
-      // 从 background 获取当前标签停留时间
-      chrome.runtime.sendMessage({ action: 'focusStatus' }, res => {
-        if (chrome.runtime.lastError) return;
-        // 显示域名即可，时长由 background 追踪
-      });
-    } catch {
-      bar.style.display = 'none';
+/**
+ * 解析用户当前正在浏览的标签页。
+ * popup 运行在独立窗口中，chrome.tabs.query({ currentWindow: true }) 拿到的是
+ * popup 窗口自身（chrome-extension://...），因此必须：
+ *   1) 优先使用 background 在打开 popup 前记录的来源标签页；
+ *   2) 回退到扫描所有窗口的active 标签页，并过滤掉扩展自身/浏览器内部页面。
+ * @returns {Promise<object|null>}
+ */
+async function resolveCurrentBrowsingTab() {
+  try {
+    const { _popupSourceTabId } = await chrome.storage.local.get('_popupSourceTabId');
+    if (_popupSourceTabId) {
+      try {
+        const tab = await chrome.tabs.get(_popupSourceTabId);
+        if (tab && isTrackableTabUrl(tab.url)) return tab;
+      } catch { /* 标签页已关闭，继续回退 */ }
     }
+    const tabs = await chrome.tabs.query({ active: true });
+    const candidate = (tabs || []).find(t => isTrackableTabUrl(t.url));
+    return candidate || null;
+  } catch (e) {
+    console.warn('解析当前浏览标签页失败:', e);
+    return null;
+  }
+}
+
+async function updateCurrentSite() {
+  const bar = document.getElementById('currentSiteBar');
+  const nameEl = document.getElementById('currentSiteName');
+  if (!bar || !nameEl) return;
+  const tab = await resolveCurrentBrowsingTab();
+  if (!tab || !tab.url) {
+    bar.style.display = 'none';
+    return;
+  }
+  try {
+    const url = new URL(tab.url);
+    const domain = url.hostname.replace(/^www\./, '');
+    nameEl.textContent = domain;
+    nameEl.title = domain;
+    bar.style.display = 'flex';
+  } catch {
+    bar.style.display = 'none';
+  }
+}
+
+// 连接诊断面板：点击「云端」状态点时展示具体原因与修复建议
+let _connDiagPanel = null;
+let _connDiagBound = false;
+
+function showConnectionDiagnosis(diag) {
+  if (!diag) return;
+  let panel = _connDiagPanel;
+  if (!panel) {
+    panel = document.createElement('div');
+    panel.id = 'connDiagPanel';
+    panel.setAttribute('role', 'dialog');
+    panel.setAttribute('aria-label', '连接诊断');
+    panel.style.cssText = 'position:fixed;left:8px;right:8px;top:40px;z-index:10000;padding:12px 14px;border-radius:10px;background:var(--surface,#fff);color:var(--text,#222);box-shadow:0 8px 24px rgba(0,0,0,.18);font-size:12px;line-height:1.6;display:none;max-height:70%;overflow:auto;';
+    document.body.appendChild(panel);
+    _connDiagPanel = panel;
+  }
+  panel.innerHTML = renderDiagnosisHtml(diag) +
+    '<div style="margin-top:10px;text-align:right;"><button type="button" data-conn-diag-close class="action-btn secondary">知道了</button></div>';
+  panel.style.display = 'block';
+  const closeBtn = panel.querySelector('[data-conn-diag-close]');
+  if (closeBtn) closeBtn.addEventListener('click', () => { panel.style.display = 'none'; });
+}
+
+function bindConnectionDiagnosisTrigger() {
+  if (_connDiagBound) return;
+  const dot = document.getElementById('connStatus');
+  const pill = dot && dot.parentElement;
+  if (!pill) return;
+  _connDiagBound = true;
+  pill.style.cursor = 'pointer';
+  pill.addEventListener('click', () => {
+    const diag = dataSync && dataSync.lastDiagnosis;
+    if (diag) showConnectionDiagnosis(diag);
   });
 }
 
@@ -246,20 +311,31 @@ async function updateConnectionStatus() {
   const dot = document.getElementById('connStatus');
   const aiBtn = document.getElementById('aiAnalysisBtn');
   if (!dot || !dataSync) return;
+  bindConnectionDiagnosisTrigger();
   try {
-    const connected = await dataSync.checkConnection();
-    dot.style.background = connected ? 'var(--green)' : 'var(--red)';
-    dot.title = connected ? '已连接后端' : '后端未连接';
-    dot.setAttribute('aria-label', connected ? '连接状态：已连接' : '连接状态：未连接');
-    if (aiBtn) {
-      aiBtn.disabled = !connected;
-      aiBtn.title = connected ? '' : '后端未连接，无法使用 AI 分析';
-    }
+    const diag = await dataSync.diagnose();
+    applyConnectionDiagnosis(dot, aiBtn, diag);
   } catch {
     dot.style.background = 'var(--red)';
     dot.title = '后端未连接';
     dot.setAttribute('aria-label', '连接状态：未连接');
     if (aiBtn) { aiBtn.disabled = true; aiBtn.title = '后端未连接，无法使用 AI 分析'; }
+  }
+}
+
+// 把诊断结果落到连接指示器上（保留原有元素与行为，只增加信息量）
+function applyConnectionDiagnosis(dot, aiBtn, diag) {
+  const connected = !!(diag && diag.ok);
+  const tip = connected ? '已连接后端' : formatDiagnosisText(diag);
+  dot.style.background = connected ? 'var(--green)' : 'var(--red)';
+  dot.title = tip;
+  const pill = dot.parentElement;
+  if (pill) pill.title = tip;
+  const reason = (diag && diag.title) || '原因未知';
+  dot.setAttribute('aria-label', connected ? '连接状态：已连接' : `连接状态：未连接（${reason}）`);
+  if (aiBtn) {
+    aiBtn.disabled = !connected;
+    aiBtn.title = connected ? '' : `${reason}，无法使用 AI 分析`;
   }
 }
 
@@ -373,10 +449,6 @@ async function loadData() {
 
     stopLoadingRotation(); loading.style.display = 'none';
     content.style.display = 'block';
-    // Batch animation delay writes to avoid forced reflow per element
-    const animEls = content.querySelectorAll('.stat-bar, .chart-card, .section');
-    animEls.forEach((el, i) => { el.style.animationDelay = `${i * 0.06}s`; });
-    requestAnimationFrame(() => { animEls.forEach(el => el.classList.add('fade-in')); });
   } catch (error) {
     console.error('加载数据失败:', error);
     stopLoadingRotation(); loading.style.display = 'none';
@@ -503,7 +575,7 @@ function renderPopupRecords(records) {
     const cat = record.category || 'other';
     return `
       <div class="record-item" data-domain="${escapeHtml(domain)}" data-category="${cat}" tabindex="0" role="button" aria-label="${escapeHtml(domain)} 的操作菜单">
-        <div class="record-title">${escapeHtml(record.title || domain)}</div>
+        <div class="record-title" title="${escapeHtml(record.title || domain)}">${escapeHtml(record.title || domain)}</div>
         <div class="record-meta">${domain} · ${time}${duration}</div>
       </div>
     `;
@@ -620,7 +692,11 @@ async function applyCategoryOverride(domain, category) {
 async function addDomainBlockRule(domain) {
   const { rules: rulesJson = '[]' } = await chrome.storage.local.get('rules');
   let rules;
-  try { rules = JSON.parse(rulesJson); } catch { rules = []; }
+  try { rules = JSON.parse(rulesJson); } catch (e) {
+    console.error('规则数据损坏，无法解析:', e);
+    notifyPopup('warning', '规则数据损坏，请在设置中手动修复');
+    return;
+  }
   // 检查是否已存在
   if (rules.some(r => r.type === 'domain_block' && r.condition?.domain === domain)) {
     notifyPopup('info', `${domain} 已在阻断规则中`);
@@ -1007,9 +1083,10 @@ async function syncToCloud() {
     syncBtn.textContent = '检查连接...';
     syncBtn.disabled = true;
 
-    const isConnected = await dataSync.checkConnection();
-    if (!isConnected) {
-      notifyPopup('warning', '无法连接服务器，请检查后端服务');
+    const diag = await dataSync.diagnose();
+    if (!diag.ok) {
+      notifyPopup('warning', `${diag.title}。本地数据完好，只是这次没上传成功。`, 6000);
+      showConnectionDiagnosis(diag);
       return;
     }
 
@@ -1021,8 +1098,10 @@ async function syncToCloud() {
 
   } catch (error) {
     console.error('同步失败:', error);
+    const info = describeSyncFailure(error);
     syncBtn.textContent = '同步失败';
-    notifyPopup('warning', `同步失败：${error.message}`);
+    notifyPopup('warning', info.message, 6000);
+    showConnectionDiagnosis(info.diagnosis);
   } finally {
     setTimeout(() => {
       syncBtn.textContent = originalText;
@@ -1046,9 +1125,10 @@ async function showAIAnalysis() {
   content.innerHTML = '<div class="ai-loading"><div class="spinner"></div><p>检查连接中...</p></div>';
 
   try {
-    const isConnected = await dataSync.checkConnection();
-    if (!isConnected) {
-      content.innerHTML = '<p style="color: var(--red); text-align: center;">无法连接到服务器<br>请确保后端服务已启动</p>';
+    const diag = await dataSync.diagnose();
+    if (!diag.ok) {
+      content.innerHTML = renderDiagnosisHtml(diag) +
+        '<p class="ai-fallback-note" style="color:var(--muted);text-align:center;margin-top:10px;">本地统计和图表不受影响，可以继续正常使用。</p>';
       return;
     }
 
@@ -1078,17 +1158,21 @@ async function showAIAnalysis() {
     console.error('AI 分析失败:', error);
     const isConnection = error.message.includes('连接') || error.message.includes('fetch') || error.message.includes('network');
     content.innerHTML = `
-      <p style="color: var(--red); text-align: center;">
+      <p class="ai-error-msg">
         AI 分析失败<br>
         ${escapeHtml(error.message)}<br><br>
         ${error.message.includes('API') ? '请配置 AI_API_KEY 环境变量' : ''}
       </p>
-      <div style="margin-top:12px;padding:10px;background:var(--surface-2);border-radius:8px;font-size:12px;text-align:center;">
-        <div style="color:var(--muted);margin-bottom:6px;">💡 本地分析仍可用</div>
+      <div class="ai-fallback">
+        <div class="ai-fallback-title">
+          <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a6 6 0 00-3.8 10.6c.5.5.8 1.1.8 1.8V16h6v-.6c0-.7.3-1.3.8-1.8A6 6 0 0012 3z"/><path d="M9.5 19h5M10.5 21.5h3"/></svg>
+          本地分析仍可用
+        </div>
         <div>仪表盘的「洞察」页面提供本地时间黑洞检测和专注曲线分析，无需后端连接。</div>
-        <button onclick="openDashboard()" class="action-btn" style="margin-top:8px;font-size:12px;padding:6px 16px;">打开仪表盘</button>
+        <button type="button" data-open-dashboard class="action-btn secondary" style="margin-top:10px;">打开仪表盘</button>
       </div>
     `;
+    content.querySelector('[data-open-dashboard]')?.addEventListener('click', openDashboard);
   } finally {
     _aiAnalysisRunning = false;
     if (aiBtn) { aiBtn.disabled = false; aiBtn.textContent = 'AI 分析'; }
@@ -1097,89 +1181,15 @@ async function showAIAnalysis() {
 
 // 显示 AI 分析结果 — analysis 包含：summary, category_stats, top_domains, issues, suggestions
 function displayAIAnalysis(analysis) {
-  const content = document.getElementById('aiAnalysisContent');
-
-  // 颜色映射
-  const categoryColors = getCategoryColors();
-  const categoryNames = WebsiteClassifier.CATEGORY_NAMES;
-
-  // 1. 总结卡片
-  let html = `
-    <div class="ai-summary-card">
-      <div class="ai-summary-label">行为总结</div>
-      <p>${escapeHtml(analysis.summary || '暂无总结')}</p>
-    </div>
-  `;
-
-  // 2. 分类占比条（如果有数据）
-  const stats = analysis.category_stats || [];
-  if (stats.length > 0) {
-    const segments = stats.map(s => {
-      const color = categoryColors[s.category] || getChartPalette()[4];
-      return `<div class="ai-stacked-segment" style="width:${s.percentage}%;background:${color}"></div>`;
-    }).join('');
-    const legend = stats.map(s => {
-      const color = categoryColors[s.category] || getChartPalette()[4];
-      const name = categoryNames[s.category] || s.category;
-      return `<span class="ai-legend-item"><span class="ai-legend-dot" style="background:${color}"></span>${name} <span class="ai-legend-pct">${s.percentage}%</span></span>`;
-    }).join('');
-    html += `
-      <div class="ai-bar-chart">
-        <div class="ai-bar-chart-title">时间分布</div>
-        <div class="ai-stacked-bar">${segments}</div>
-        <div class="ai-bar-legend">${legend}</div>
-      </div>
-    `;
-  }
-
-  // 3. 热门网站表格（如果有数据）
-  const domains = analysis.top_domains || [];
-  if (domains.length > 0) {
-    const rows = domains.slice(0, 5).map((d, i) => `
-      <tr>
-        <td style="color:var(--muted);font-size:11px;">${i + 1}</td>
-        <td class="domain-name">${escapeHtml(d.domain)}</td>
-        <td>${d.visits} 次</td>
-        <td class="domain-dur">${formatDuration(d.totalDuration)}</td>
-      </tr>
-    `).join('');
-    html += `
-      <div class="ai-table-wrap">
-        <div class="ai-table-title">热门网站 Top 5</div>
-        <table class="ai-table">
-          <thead><tr><th>#</th><th>网站</th><th>访问</th><th>时长</th></tr></thead>
-          <tbody>${rows}</tbody>
-        </table>
-      </div>
-    `;
-  }
-
-  // 4. 问题卡片
-  const issues = analysis.issues || [];
-  const issuesHtml = issues.map(issue =>
-    `<li class="ai-issue-card">${escapeHtml(issue)}</li>`
-  ).join('') || '<li class="ai-issue-card">暂未发现明显问题。</li>';
-
-  // 5. 建议卡片
-  const suggestions = analysis.suggestions || [];
-  const suggestionsHtml = suggestions.map(s =>
-    `<li class="ai-suggestion-card">${escapeHtml(s)}</li>`
-  ).join('') || '<li class="ai-suggestion-card">暂无建议。</li>';
-
-  html += `
-    <ul class="ai-card-list">${issuesHtml}</ul>
-    <ul class="ai-card-list">${suggestionsHtml}</ul>
-  `;
-
-  content.innerHTML = html;
+  renderAIReport('aiAnalysisContent', analysis, { compact: true, categoryNames: WebsiteClassifier.CATEGORY_NAMES });
 }
 
 // 关闭模态框
 function closeModal() {
   const modal = document.getElementById('aiAnalysisModal');
   modal.style.display = 'none';
-  document.removeEventListener('keydown', _modalKeyHandler);
-  if (modal._returnFocus && typeof modal._returnFocus.focus === 'function') modal._returnFocus.focus();
+  destroyAIReportChart();
+  teardownModalFocusTrap(modal);
 }
 
 // 点击模态框外部关闭
@@ -1189,28 +1199,6 @@ document.getElementById('aiAnalysisModal').addEventListener('click', function(e)
 document.getElementById('goalModal').addEventListener('click', function(e) {
   if (e.target === this) closeGoalModal();
 });
-
-let _modalKeyHandler = null;
-function setupModalFocusTrap(modalId, closeFn) {
-  const modal = document.getElementById(modalId);
-  modal._returnFocus = document.activeElement;
-  // 移除上一个模态框的键盘监听器
-  if (_modalKeyHandler) document.removeEventListener('keydown', _modalKeyHandler);
-  function onKey(e) {
-    if (e.key === 'Escape') { closeFn(); return; }
-    if (e.key === 'Tab') {
-      const focusable = modal.querySelectorAll('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])');
-      if (!focusable.length) return;
-      const first = focusable[0], last = focusable[focusable.length - 1];
-      if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
-      else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
-    }
-  }
-  _modalKeyHandler = onKey;
-  document.addEventListener('keydown', onKey);
-  const firstBtn = modal.querySelector('button, input, select, [tabindex]');
-  if (firstBtn) setTimeout(() => firstBtn.focus(), 50);
-}
 
 function displayAdvancedAnalysisEmptyState(message = '同步云端数据后将显示高级分析结果') {
   const blackholeContainer = document.getElementById('blackholeStats');
@@ -1490,15 +1478,13 @@ function displayGoals(goals) {
 function openGoalModal() {
   const modal = document.getElementById('goalModal');
   modal.style.display = 'flex';
-  _modalKeyHandler = null;
   setupModalFocusTrap('goalModal', closeGoalModal);
 }
 
 function closeGoalModal() {
   const modal = document.getElementById('goalModal');
   modal.style.display = 'none';
-  document.removeEventListener('keydown', _modalKeyHandler);
-  if (modal._returnFocus && typeof modal._returnFocus.focus === 'function') modal._returnFocus.focus();
+  teardownModalFocusTrap(modal);
 }
 
 let _savingGoal = false;

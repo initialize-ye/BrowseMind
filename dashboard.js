@@ -1,15 +1,17 @@
 // BrowseMind 仪表盘 - 数据可视化与分析工作台
 /* global Chart */
 
-import { DataProcessor, WebsiteClassifier, StatisticsAnalyzer, LocalAdvancedAnalyzer, HabitScorer } from './dataProcessor.js';
-import { DataSync, getPreferences, escapeHtml, validateBrowsingData, fetchWithRetry, formatDuration, authFetch } from './dataSync.js';
-import { prefersReducedMotion, chartAnimation, todayString, toLocalDate, extractDomain, calculateDailyTrend, getChartPalette, invalidateChartPalette, getChartPaletteWithAlpha, applyAccentColor, getCategoryColors, CATEGORY_MAP, GOAL_TYPE_NAMES, getGridColor } from './shared.js';
+import { DataProcessor, WebsiteClassifier, StatisticsAnalyzer, LocalAdvancedAnalyzer, HabitScorer, sanitizeBrowsingRecords, mergeBrowsingRecords } from './dataProcessor.js';
+import { DataSync, getPreferences, escapeHtml, validateBrowsingData, fetchWithRetry, formatDuration, authFetch, DEFAULT_API_BASE_URL, DEFAULT_PREFERENCES, normalizeApiBaseUrl, isInsecureApiBaseUrl, formatDiagnosisText, renderDiagnosisHtml, describeSyncFailure } from './dataSync.js';
+import { prefersReducedMotion, chartAnimation, todayString, toLocalDate, extractDomain, calculateDailyTrend, getChartPalette, invalidateChartPalette, getChartPaletteWithAlpha, applyAccentColor, getCategoryColors, CATEGORY_MAP, GOAL_TYPE_NAMES, getGridColor, showConfirm, setupModalFocusTrap, teardownModalFocusTrap, renderAIReport, destroyAIReportChart, renderBlackholesToContainer, setClassifier } from './shared.js';
+
+setClassifier(WebsiteClassifier);
 
 const DEBUG = false;
 
 let palette = getChartPalette();
 let dataSync = null;
-let _connectionCache = { result: null, time: 0 };
+let _connectionCache = { result: null, diag: null, time: 0 };
 const CONNECTION_CACHE_TTL = 30000; // 30s
 // Centralized CSS variable fallbacks for canvas rendering (hex required by Canvas API)
 const CSS_FALLBACKS = {
@@ -19,14 +21,56 @@ const CSS_FALLBACKS = {
 function cssVar(name, fallback) {
   return getComputedStyle(document.documentElement).getPropertyValue(name).trim() || fallback;
 }
-async function cachedCheckConnection() {
+// 带缓存的连接诊断：返回结构化结果（原因 + 修复建议）
+async function cachedDiagnose(force = false) {
   const now = Date.now();
-  if (_connectionCache.result !== null && now - _connectionCache.time < CONNECTION_CACHE_TTL) {
-    return _connectionCache.result;
+  if (!force && _connectionCache.diag && now - _connectionCache.time < CONNECTION_CACHE_TTL) {
+    return _connectionCache.diag;
   }
-  const result = await dataSync.checkConnection();
-  _connectionCache = { result, time: now };
-  return result;
+  let diag;
+  try {
+    diag = await dataSync.diagnose({ force });
+  } catch (e) {
+    diag = describeSyncFailure(e).diagnosis;
+  }
+  _connectionCache = { result: !!(diag && diag.ok), diag, time: now };
+  return diag;
+}
+async function cachedCheckConnection() {
+  const diag = await cachedDiagnose();
+  return !!(diag && diag.ok);
+}
+// 「后端未连接」类提示统一附带原因与修复建议
+function notConnectedHtml(fallbackText) {
+  const diag = _connectionCache.diag;
+  const head = escapeHtml(fallbackText);
+  if (!diag || diag.ok) return head;
+  const tail = diag.suggestion ? `怎么修：${escapeHtml(diag.suggestion)}` : '';
+  return `${head}<div class="conn-diag-inline" style="margin-top:6px;color:var(--muted);font-size:12px;line-height:1.6;">原因：${escapeHtml(diag.title)}。${tail}</div>`;
+}
+function notConnectedText(fallbackText) {
+  const diag = _connectionCache.diag;
+  if (!diag || diag.ok) return fallbackText;
+  return `${fallbackText}（原因：${diag.title}。${diag.suggestion || ''}）`;
+}
+// 连接诊断面板：点击状态栏时展示完整原因与修复建议
+let _connDiagPanel = null;
+function showConnectionDiagnosis(diag) {
+  if (!diag) return;
+  let panel = _connDiagPanel;
+  if (!panel) {
+    panel = document.createElement('div');
+    panel.id = 'connDiagPanel';
+    panel.setAttribute('role', 'dialog');
+    panel.setAttribute('aria-label', '连接诊断');
+    panel.style.cssText = 'position:fixed;left:50%;transform:translateX(-50%);top:64px;width:min(560px,92vw);z-index:10000;padding:16px 18px;border-radius:12px;background:var(--surface,#fff);color:var(--text,#222);box-shadow:0 12px 32px rgba(0,0,0,.22);font-size:13px;line-height:1.7;display:none;max-height:70vh;overflow:auto;';
+    document.body.appendChild(panel);
+  }
+  panel.innerHTML = renderDiagnosisHtml(diag) +
+    '<div style="margin-top:12px;text-align:right;"><button type="button" data-conn-diag-close class="btn-secondary">知道了</button></div>';
+  panel.style.display = 'block';
+  const closeBtn = panel.querySelector('[data-conn-diag-close]');
+  if (closeBtn) closeBtn.addEventListener('click', () => { panel.style.display = 'none'; });
 }
 let trendChart = null;
 let hourlyChart = null;
@@ -40,29 +84,6 @@ let currentClassifiedData = [];
 let domainFilterTimer = null;
 // 侧边栏标签页 ID 列表（与 HTML data-sidebar-tab 属性对应）
 const SIDEBAR_TABS = ['dashboard', 'insights', 'actions', 'rules', 'settings'];
-
-// Modal focus trap
-let _modalKeyHandler = null;
-function setupModalFocusTrap(modal, closeFn) {
-  if (typeof modal === 'string') modal = document.getElementById(modal);
-  if (!modal) return;
-  modal._returnFocus = document.activeElement;
-  if (_modalKeyHandler) document.removeEventListener('keydown', _modalKeyHandler);
-  function onKey(e) {
-    if (e.key === 'Escape') { closeFn(); return; }
-    if (e.key === 'Tab') {
-      const focusable = modal.querySelectorAll('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])');
-      if (!focusable.length) return;
-      const first = focusable[0], last = focusable[focusable.length - 1];
-      if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
-      else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
-    }
-  }
-  _modalKeyHandler = onKey;
-  document.addEventListener('keydown', onKey);
-  const firstBtn = modal.querySelector('button, input, select, [tabindex]');
-  if (firstBtn) setTimeout(() => firstBtn.focus(), 50);
-}
 
 // formatDuration() is defined in dataSync.js (shared with popup)
 function log(message) {
@@ -181,11 +202,11 @@ function setNote(message, type = 'info') {
   const container = document.getElementById('toastContainer');
   const toast = document.createElement('div');
   const bgMap = { success: 'var(--green-soft)', danger: 'var(--red-soft)', warning: 'var(--yellow-soft)', info: 'var(--accent-soft)' };
-  const colorMap = { success: 'var(--green)', danger: 'var(--red)', warning: 'var(--yellow)', info: 'var(--accent)' };
-  toast.style.cssText = `pointer-events:auto;margin-bottom:8px;padding:12px 16px;border-radius:var(--radius-sm);background:${bgMap[type] || bgMap.info};color:${colorMap[type] || colorMap.info};font-size:13px;line-height:1.5;box-shadow:var(--shadow);opacity:0;transition:opacity .2s ease;`;
+  const colorMap = { success: 'var(--green-ink)', danger: 'var(--red-ink)', warning: 'var(--yellow-ink)', info: 'var(--accent-ink)' };
+  toast.style.cssText = `pointer-events:auto;margin-bottom:8px;padding:11px 16px;border-radius:var(--radius-sm);border:1px solid var(--line);background:${bgMap[type] || bgMap.info};color:${colorMap[type] || colorMap.info};font-size:var(--fs-sm);line-height:1.5;box-shadow:var(--shadow-hover);opacity:0;transform:translateY(-6px);transition:opacity .2s ease,transform .2s ease;`;
   toast.textContent = message;
   container.appendChild(toast);
-  requestAnimationFrame(() => { toast.style.opacity = '1'; });
+  requestAnimationFrame(() => { toast.style.opacity = '1'; toast.style.transform = 'translateY(0)'; });
   setTimeout(() => {
     toast.style.opacity = '0';
     setTimeout(() => toast.remove(), 300);
@@ -288,6 +309,7 @@ async function switchSidebarTab(tab, options = {}) {
     // 离开仪表盘标签时销毁图表释放内存
     if (trendChart) { trendChart.destroy(); trendChart = null; }
     if (hourlyChart) { hourlyChart.destroy(); hourlyChart = null; }
+    destroyAIReportChart();
   }
   if (tab === 'settings') {
     try { await loadPreferences(); } catch (e) { if (DEBUG) console.warn('加载设置失败:', e); }
@@ -319,6 +341,7 @@ function applyPreferencesToForm(preferences) {
   document.getElementById('quietHoursStartInput').value = preferences.quietHoursStart || '';
   document.getElementById('quietHoursEndInput').value = preferences.quietHoursEnd || '';
   document.getElementById('focusDurationsInput').value = preferences.focusDurations || '25,45,60';
+  document.getElementById('focusLockEnabledInput').checked = preferences.focusLockEnabled !== false;
   document.getElementById('dailySummaryEnabledInput').checked = Boolean(preferences.dailySummaryEnabled);
   document.getElementById('dailySummaryHourInput').value = preferences.dailySummaryHour || 21;
   // 主题自定义
@@ -335,7 +358,7 @@ async function loadPreferences() {
 }
 function readPreferencesFromForm() {
   return {
-    apiBaseUrl: document.getElementById('apiBaseUrlInput').value.trim() || DEFAULT_API_BASE_URL,
+    apiBaseUrl: normalizeApiBaseUrl(document.getElementById('apiBaseUrlInput').value) || DEFAULT_API_BASE_URL,
     autoSyncEnabled: document.getElementById('autoSyncEnabledInput').checked,
     notificationsEnabled: document.getElementById('notificationsEnabledInput').checked,
     autoSyncDebounceMs: Math.max(1000, Number(document.getElementById('autoSyncDebounceInput').value || 15) * 1000),
@@ -349,6 +372,7 @@ function readPreferencesFromForm() {
     quietHoursStart: document.getElementById('quietHoursStartInput').value || '',
     quietHoursEnd: document.getElementById('quietHoursEndInput').value || '',
     focusDurations: document.getElementById('focusDurationsInput').value.trim() || '25,45,60',
+    focusLockEnabled: document.getElementById('focusLockEnabledInput').checked,
     dailySummaryEnabled: document.getElementById('dailySummaryEnabledInput').checked,
     dailySummaryHour: Math.max(0, Math.min(23, Number(document.getElementById('dailySummaryHourInput').value || 21))),
     // 主题自定义
@@ -363,7 +387,7 @@ async function initDataSync() {
   const { apiBaseUrl } = await getPreferences();
   if (!dataSync || dataSync.apiBaseUrl !== apiBaseUrl) {
     dataSync = new DataSync(apiBaseUrl);
-    _connectionCache = { result: null, time: 0 };
+    _connectionCache = { result: null, diag: null, time: 0 };
   }
   return dataSync;
 }
@@ -626,7 +650,7 @@ function showDomainDetail(domain) {
   recordsDiv.innerHTML = records.slice(-20).reverse().map(r => `<div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--line);font-size:12px;"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0;">${escapeHtml(r.title || r.url || '')}</span><span style="color:var(--muted);white-space:nowrap;margin-left:8px;">${formatDuration(r.duration || 0)}</span></div>`).join('');
 
   modal.style.display = 'flex';
-  const closeDomainModal = () => { modal.style.display = 'none'; if (modal._returnFocus) modal._returnFocus.focus(); };
+  const closeDomainModal = () => { modal.style.display = 'none'; teardownModalFocusTrap(modal); };
   setupModalFocusTrap(modal, closeDomainModal);
 }
 
@@ -689,7 +713,7 @@ function _renderDomainPage() {
     return `<div class="domain-row"><div><div class="domain-name" data-detail-domain="${encDomain}" style="cursor:pointer;" title="点击查看站点详情">${escapeHtml(domain.domain)}</div><div class="domain-meta">${domain.visits} 次访问 · ${escapeHtml(domain.categoryName || '全部分类')}</div></div><div class="domain-meta"><span>${formatDuration(domain.duration)}</span> <button class="ghost" data-correct-domain="${encDomain}" data-correct-cat="${encCat}" style="min-height:28px;padding:2px 8px;font-size:11px;">修改分类</button></div></div>`;
   }).join('');
   if (page.length < _allDomains.length) {
-    container.innerHTML += `<div style="text-align:center;padding:10px;"><button class="ghost" id="loadMoreDomains" style="font-size:12px;min-height:32px;">加载更多 (${_allDomains.length - page.length} 条)</button></div>`;
+    container.insertAdjacentHTML('beforeend', `<div style="text-align:center;padding:10px;"><button class="ghost" id="loadMoreDomains" style="font-size:12px;min-height:32px;">加载更多 (${_allDomains.length - page.length} 条)</button></div>`);
     document.getElementById('loadMoreDomains').addEventListener('click', () => {
       _domainPage++;
       _renderDomainPage();
@@ -1500,44 +1524,7 @@ function renderAttentionCurve(attentionCurve) {
   attentionChart = new Chart(ctx, { type: 'line', data: { labels, datasets: [{ label: '专注度', data: scores, borderColor: palette[0], backgroundColor: palette[0] + '14', tension: .36, fill: true }] }, options: { responsive: true, maintainAspectRatio: false, animation: chartAnimation, plugins: { legend: { display: false } }, scales: { y: { beginAtZero: true, max: 100, grid: { color: getGridColor() } }, x: { grid: { display: false } } } } });
 }
 function renderAIAnalysis(analysis) {
-  const container = document.getElementById('aiAnalysisResult');
-
-  const categoryColors = getCategoryColors();
-  const categoryNames = WebsiteClassifier.CATEGORY_NAMES;
-
-  // 1. 总结卡片
-  let html = `<div class="ai-summary-card"><div class="ai-summary-label">行为总结</div><p>${escapeHtml(analysis.summary || '暂无总结')}</p></div>`;
-
-  // 2. 分类占比条
-  const stats = analysis.category_stats || [];
-  if (stats.length > 0) {
-    const segments = stats.map(s => {
-      const color = categoryColors[s.category] || palette[4];
-      return `<div class="ai-stacked-segment" style="width:${s.percentage}%;background:${color}"></div>`;
-    }).join('');
-    const legend = stats.map(s => {
-      const color = categoryColors[s.category] || palette[4];
-      const name = categoryNames[s.category] || s.category;
-      return `<span class="ai-legend-item"><span class="ai-legend-dot" style="background:${color}"></span>${name} <span class="ai-legend-pct">${s.percentage}%</span></span>`;
-    }).join('');
-    html += `<div class="ai-bar-chart"><div class="ai-bar-chart-title">时间分布</div><div class="ai-stacked-bar">${segments}</div><div class="ai-bar-legend">${legend}</div></div>`;
-  }
-
-  // 3. 热门网站表格
-  const domains = analysis.top_domains || [];
-  if (domains.length > 0) {
-    const rows = domains.slice(0, 8).map((d, i) => `<tr><td style="color:var(--muted);font-size:11px;">${i + 1}</td><td class="domain-name">${escapeHtml(d.domain)}</td><td>${d.visits} 次</td><td class="domain-dur">${formatDuration(d.totalDuration)}</td></tr>`).join('');
-    html += `<div class="ai-table-wrap"><div class="ai-table-title">热门网站</div><table class="ai-table"><thead><tr><th>#</th><th>网站</th><th>访问</th><th>时长</th></tr></thead><tbody>${rows}</tbody></table></div>`;
-  }
-
-  // 4. 问题卡片
-  const issues = (analysis.issues || []).map(issue => `<li class="ai-issue-card">${escapeHtml(issue)}</li>`).join('') || '<li class="ai-issue-card">暂未发现明显问题。</li>';
-
-  // 5. 建议卡片
-  const suggestions = (analysis.suggestions || []).map(s => `<li class="ai-suggestion-card">${escapeHtml(s)}</li>`).join('') || '<li class="ai-suggestion-card">暂无建议。</li>';
-
-  html += `<ul class="ai-card-list">${issues}</ul><ul class="ai-card-list">${suggestions}</ul>`;
-  container.innerHTML = html;
+  renderAIReport('aiAnalysisResult', analysis, { maxDomains: 8, categoryNames: WebsiteClassifier.CATEGORY_NAMES });
 }
 function renderReports(reports) {
   const container = document.getElementById('reportList');
@@ -1600,42 +1587,46 @@ function renderAdvancedEmpty(message) {
   }
 }
 async function loadAdvancedInsights() {
-  const preferences = await getPreferences();
-  await initDataSync();
-
-  // 显示加载状态
   const blackholeEl = document.getElementById('blackholeStats');
   const attentionEl = document.getElementById('attentionStats');
   const loadingHtml = '<div class="empty-line" style="text-align:center;padding:20px;"><div class="spinner"></div><div style="color:var(--muted);font-size:13px;">正在加载高级洞察...</div></div>';
   if (blackholeEl) blackholeEl.innerHTML = loadingHtml;
   if (attentionEl) attentionEl.innerHTML = loadingHtml;
 
-  if (await cachedCheckConnection()) {
-    await dataSync.initUserId();
-    const response = await authFetch(`${dataSync.apiBaseUrl}/api/advanced-analysis/${dataSync.userId}?days=${preferences.analysisDays}&blackhole_threshold=${preferences.blackholeThresholdMinutes}`);
-    if (response.ok) {
-      const analysis = await response.json();
-      renderBlackholes(analysis.blackholes);
-      renderAttentionCurve(analysis.attentionCurve);
+  try {
+    const preferences = await getPreferences();
+    await initDataSync();
+
+    if (await cachedCheckConnection()) {
+      await dataSync.initUserId();
+      const response = await authFetch(`${dataSync.apiBaseUrl}/api/advanced-analysis/${dataSync.userId}?days=${preferences.analysisDays}&blackhole_threshold=${preferences.blackholeThresholdMinutes}`);
+      if (response.ok) {
+        const analysis = await response.json();
+        renderBlackholes(analysis.blackholes);
+        renderAttentionCurve(analysis.attentionCurve);
+        return;
+      }
+      if (response.status !== 404) {
+        const error = await response.json().catch(() => ({}));
+        throw new Error(error.detail || '高级分析失败');
+      }
+    }
+
+    // 后端不可用或无云端数据 — 使用本地离线分析
+    const { browsingData = [] } = await chrome.storage.local.get('browsingData');
+    if (!browsingData.length) {
+      renderAdvancedEmpty('暂无浏览数据，无法进行高级分析。');
       return;
     }
-    if (response.status !== 404) {
-      const error = await response.json().catch(() => ({}));
-      throw new Error(error.detail || '高级分析失败');
-    }
+    const cleanedData = new DataProcessor(browsingData).clean().getData();
+    const localAnalyzer = new LocalAdvancedAnalyzer(preferences.blackholeThresholdMinutes);
+    const analysis = localAnalyzer.analyzeAll(cleanedData, preferences.blackholeThresholdMinutes);
+    renderBlackholes(analysis.blackholes);
+    renderAttentionCurve(analysis.attentionCurve);
+  } catch (e) {
+    console.error('loadAdvancedInsights error:', e);
+    renderAdvancedEmpty(`加载失败：${escapeHtml(e.message || '未知错误')}`);
   }
-
-  // 后端不可用或无云端数据 — 使用本地离线分析
-  const { browsingData = [] } = await chrome.storage.local.get('browsingData');
-  if (!browsingData.length) {
-    renderAdvancedEmpty('暂无浏览数据，无法进行高级分析。');
-    return;
-  }
-  const cleanedData = new DataProcessor(browsingData).clean().getData();
-  const localAnalyzer = new LocalAdvancedAnalyzer(preferences.blackholeThresholdMinutes);
-  const analysis = localAnalyzer.analyzeAll(cleanedData, preferences.blackholeThresholdMinutes);
-  renderBlackholes(analysis.blackholes);
-  renderAttentionCurve(analysis.attentionCurve);
 }
 
 async function runComparison() {
@@ -1645,7 +1636,7 @@ async function runComparison() {
   try {
     await initDataSync();
     if (!(await cachedCheckConnection())) {
-      container.innerHTML = '<div class="empty">后端未连接，无法进行周期对比。</div>';
+      container.innerHTML = `<div class="empty">${notConnectedHtml('后端未连接，无法进行周期对比。')}</div>`;
       return;
     }
     await dataSync.initUserId();
@@ -1965,7 +1956,7 @@ async function loadLatestAIAnalysis() {
   try {
     await initDataSync();
     if (!(await cachedCheckConnection())) {
-      container.innerHTML = '<div class="empty">后端未连接，无法加载 AI 分析。</div>';
+      container.innerHTML = `<div class="empty">${notConnectedHtml('后端未连接，无法加载 AI 分析。')}</div>`;
       return;
     }
     await dataSync.initUserId();
@@ -2014,7 +2005,7 @@ async function loadLeaderboard() {
   try {
     await initDataSync();
     if (!(await cachedCheckConnection())) {
-      container.innerHTML = '<div class="empty">后端未连接，无法加载排行榜。</div>';
+      container.innerHTML = `<div class="empty">${notConnectedHtml('后端未连接，无法加载排行榜。')}</div>`;
       return;
     }
     await dataSync.initUserId();
@@ -2058,7 +2049,7 @@ async function joinLeaderboard() {
   try {
     await initDataSync();
     if (!(await cachedCheckConnection())) {
-      setNote('后端未连接，无法加入排行榜', 'warning');
+      setNote(notConnectedText('后端未连接，无法加入排行榜'), 'warning');
       return;
     }
     await dataSync.initUserId();
@@ -2134,6 +2125,119 @@ async function loadAnalytics() {
   return { count: classifiedData.length, topCategoryText };
 }
 
+// 数据健康与备份面板（动态创建，最小接入；不改动既有 UI 结构）
+function _formatBytes(bytes) {
+  const b = Number(bytes) || 0;
+  if (b < 1024) return `${b} B`;
+  if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
+  return `${(b / 1024 / 1024).toFixed(2)} MB`;
+}
+
+function _sendBgMessage(payload) {
+  return new Promise(resolve => {
+    try {
+      chrome.runtime.sendMessage(payload, res => {
+        if (chrome.runtime.lastError) { resolve({ ok: false, error: chrome.runtime.lastError.message }); return; }
+        resolve(res || { ok: false, error: '无响应' });
+      });
+    } catch (e) { resolve({ ok: false, error: String(e && e.message) }); }
+  });
+}
+
+function _setDataHealthNote(text, kind) {
+  const note = document.getElementById('dataHealthNote');
+  if (!note) return;
+  note.textContent = text;
+  note.className = `note visible ${kind || ''}`;
+  setTimeout(() => note.classList.remove('visible'), 6000);
+}
+
+async function triggerBackupNow() {
+  const btn = document.getElementById('backupNowBtn');
+  if (btn) btn.disabled = true;
+  const res = await _sendBgMessage({ action: 'createBackup' });
+  if (btn) btn.disabled = false;
+  if (res && res.ok) {
+    _setDataHealthNote(`备份完成：${res.count} 条记录（${_formatBytes(res.bytes)}），当前保留 ${res.kept} 份`, 'success');
+  } else {
+    _setDataHealthNote(`备份失败：${(res && res.error) || '未知错误'}`, 'danger');
+  }
+  await renderDataHealthPanel();
+}
+
+async function triggerRestoreBackup() {
+  const confirmed = await showConfirm('从最新备份恢复缺失的记录？已存在的记录不会被覆盖或删除。', { okLabel: '恢复', danger: false });
+  if (!confirmed) return;
+  const btn = document.getElementById('restoreBackupBtn');
+  if (btn) btn.disabled = true;
+  const res = await _sendBgMessage({ action: 'restoreBackup' });
+  if (btn) btn.disabled = false;
+  if (res && res.ok) {
+    _setDataHealthNote(`恢复完成：备份含 ${res.restoredCount} 条，新增 ${res.added} 条，跳过 ${res.skipped} 条重复`, 'success');
+    await refreshDashboard();
+  } else {
+    _setDataHealthNote(`恢复失败：${(res && res.error) || '未知错误'}`, 'danger');
+  }
+  await renderDataHealthPanel();
+}
+
+async function renderDataHealthPanel() {
+  let panel = document.getElementById('dataHealthPanel');
+  if (!panel) {
+    const host = document.getElementById('storageUsageBar')?.closest('.panel');
+    if (!host || !host.parentNode) return;
+    panel = document.createElement('div');
+    panel.id = 'dataHealthPanel';
+    panel.className = 'panel';
+    panel.innerHTML = '<h2 class="sub-heading">数据健康与备份</h2>'
+      + '<div id="dataHealthText" class="muted" aria-live="polite">检查中...</div>'
+      + '<div class="button-row compact" style="margin-top:8px;">'
+      + '<button id="backupNowBtn" class="ghost">立即备份</button>'
+      + '<button id="restoreBackupBtn" class="ghost">从备份恢复</button>'
+      + '</div>'
+      + '<div class="note" id="dataHealthNote" aria-live="polite"></div>';
+    host.parentNode.insertBefore(panel, host.nextSibling);
+    document.getElementById('backupNowBtn').addEventListener('click', triggerBackupNow);
+    document.getElementById('restoreBackupBtn').addEventListener('click', triggerRestoreBackup);
+  }
+  const textEl = document.getElementById('dataHealthText');
+  if (!textEl) return;
+
+  const health = await _sendBgMessage({ action: 'getDataHealth' });
+  if (!health || !health.ok) {
+    textEl.textContent = `无法获取数据健康状态：${(health && health.error) || '后台无响应'}`;
+    return;
+  }
+
+  const lines = [];
+  lines.push(`记录 ${health.recordCount} 条 · 占用 ${_formatBytes(health.bytesInUse)} / ${_formatBytes(health.quotaBytes)}（${(health.usageRatio * 100).toFixed(1)}%）`);
+  lines.push(health.backupCount
+    ? `自动备份 ${health.backupCount} 份 · 最近一次 ${new Date(health.lastBackupAt).toLocaleString('zh-CN')}`
+    : '尚无自动备份（首次备份将在下次定时任务或点击「立即备份」时创建）');
+  if (health.invalidBackups) lines.push(`⚠ ${health.invalidBackups} 份备份校验失败`);
+  if (health.lostRecords) {
+    lines.push(`⚠ 累计丢失 ${health.lostRecords} 条记录（最近 ${new Date(health.lastLossAt).toLocaleString('zh-CN')}，原因：${health.lossReasonText || health.lossReason}）`);
+  }
+  if (health.corruptedDropped || health.corruptedRepaired) {
+    lines.push(`已隔离损坏记录 ${health.corruptedDropped} 条，修复 ${health.corruptedRepaired} 条`);
+  }
+  if (health.restoredAt) {
+    lines.push(`最近一次恢复：${new Date(health.restoredAt).toLocaleString('zh-CN')}（${health.restoredReason}）`);
+  }
+  if (health.restoreAvailable) {
+    lines.push('⚠ 主数据为空但存在备份 —— 如非主动清空，可点击「从备份恢复」找回数据');
+  }
+  if (health.level === 'critical') {
+    lines.push('⚠ 存储空间接近上限，请立即导出 JSON 备份并清理旧数据');
+  } else if (health.level === 'warning') {
+    lines.push('存储空间已超过 75%，建议导出一次 JSON 备份');
+  }
+  textEl.textContent = lines.join('\n');
+  textEl.style.whiteSpace = 'pre-line';
+  const restoreBtn = document.getElementById('restoreBackupBtn');
+  if (restoreBtn) restoreBtn.disabled = health.backupCount === 0;
+}
+
 // 存储用量指示器
 async function renderStorageUsage() {
   const fillEl = document.getElementById('storageUsageFill');
@@ -2182,19 +2286,28 @@ async function refreshDashboard() {
       }
     } catch (_) {}
   }
-  const connected = await cachedCheckConnection();
+  const diag = await cachedDiagnose();
+  const connected = !!(diag && diag.ok);
   const syncText = lastSyncTime ? `上次同步：${new Date(lastSyncTime).toLocaleString('zh-CN')}` : '尚未同步。';
   const days = preferences.analysisDays;
   const hour = new Date().getHours();
   const greeting = hour < 6 ? '夜深了' : hour < 12 ? '早上好' : hour < 14 ? '中午好' : hour < 18 ? '下午好' : '晚上好';
   const connDot = `<span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${connected ? 'var(--green)' : 'var(--red)'};vertical-align:middle;margin-right:4px;"></span>`;
-  document.getElementById('statusNote').innerHTML = `${connDot}${connected ? '云服务器连接正常' : '后端未连接'} · 已载入 ${analytics.count} 条本地记录 · ${syncText} · 分析窗口 ${days} 天`;
+  const connText = connected ? '云服务器连接正常' : `${escapeHtml(diag.title)}（点击查看怎么修）`;
+  const statusNote = document.getElementById('statusNote');
+  statusNote.innerHTML = `${connDot}${connText} · 已载入 ${analytics.count} 条本地记录 · ${syncText} · 分析窗口 ${days} 天`;
+  statusNote.title = connected ? '已连接后端' : formatDiagnosisText(diag);
+  if (!connected && !statusNote.dataset.diagBound) {
+    statusNote.dataset.diagBound = '1';
+    statusNote.style.cursor = 'pointer';
+    statusNote.addEventListener('click', () => showConnectionDiagnosis(_connectionCache.diag));
+  }
   document.getElementById('analysisWindowDesc').textContent = `${greeting} — 查看最近 ${days} 天的访问、分类、时段和高频站点。`;
   document.getElementById('weekVisitsLabel').textContent = `${days} 天访问`;
   document.getElementById('trendChartTitle').textContent = `${days} 天趋势`;
 
   // 并行加载独立模块
-  const tasks = [loadRules(), renderStorageUsage()];
+  const tasks = [loadRules(), renderStorageUsage(), renderDataHealthPanel()];
   if (activeSidebarTab === 'insights') {
     tasks.push(loadAdvancedInsights(), loadReports(), loadLatestAIAnalysis(), loadFocusStats(), loadLeaderboard(), renderProductivityPanel());
   }
@@ -2212,12 +2325,13 @@ async function refreshDashboard() {
 async function syncNow() {
   const button = document.getElementById('syncBtn');
   setButtonBusy(button, true, '同步中...');
-  try { await initDataSync(); log('开始同步本地数据...'); const result = await dataSync.syncLocalData(); setNote(result.message || '同步完成', 'success'); log(`同步完成：${result.message || '成功'}`); await refreshDashboard(); } catch (error) { setNote(`同步失败：${error.message}`, 'danger'); log(`同步失败：${error.message}`); } finally { setButtonBusy(button, false); }
+  try {
+    await initDataSync(); log('开始同步本地数据...'); const result = await dataSync.syncLocalData(); setNote(result.message || '同步完成', 'success'); log(`同步完成：${result.message || '成功'}`); await refreshDashboard(); } catch (error) { const info = describeSyncFailure(error); setNote(info.message, 'danger'); log(`同步失败（本地数据完好）：${info.raw}`); showConnectionDiagnosis(info.diagnosis); } finally { setButtonBusy(button, false); }
 }
 async function runAIAnalysis() {
   const button = document.getElementById('aiBtn');
   setButtonBusy(button, true, '分析中...');
-  try { const preferences = await getPreferences(); await initDataSync(); if (!(await cachedCheckConnection())) throw new Error('无法连接后端服务'); await dataSync.initUserId(); log('开始 AI 分析...'); const response = await authFetch(`${dataSync.apiBaseUrl}/api/ai-analysis/${dataSync.userId}?days=${preferences.analysisDays}`, { method: 'POST' }); if (!response.ok) { const error = await response.json().catch(() => ({})); throw new Error(error.detail || 'AI 分析失败'); } const analysis = await response.json(); renderAIAnalysis(analysis); await loadReports(); setNote(`AI 分析完成：${analysis.summary}`, 'success'); log(`AI 总结：${analysis.summary}`); await switchSidebarTab('insights', { focusPanel: true }); } catch (error) { setNote(`AI 分析失败：${error.message}。本地分析（时间黑洞/专注曲线）仍可在洞察页面使用。`, 'danger'); log(`AI 分析失败：${error.message}`); } finally { setButtonBusy(button, false); }
+  try { const preferences = await getPreferences(); await initDataSync(); if (!(await cachedCheckConnection())) throw new Error(notConnectedText('无法连接后端服务')); await dataSync.initUserId(); log('开始 AI 分析...'); const response = await authFetch(`${dataSync.apiBaseUrl}/api/ai-analysis/${dataSync.userId}?days=${preferences.analysisDays}`, { method: 'POST' }); if (!response.ok) { const error = await response.json().catch(() => ({})); throw new Error(error.detail || 'AI 分析失败'); } const analysis = await response.json(); renderAIAnalysis(analysis); await loadReports(); setNote(`AI 分析完成：${analysis.summary}`, 'success'); log(`AI 总结：${analysis.summary}`); await switchSidebarTab('insights', { focusPanel: true }); } catch (error) { setNote(`AI 分析失败：${error.message}。本地分析（时间黑洞/专注曲线）仍可在洞察页面使用。`, 'danger'); log(`AI 分析失败：${error.message}`); } finally { setButtonBusy(button, false); }
 }
 // ==================== 规则引擎 UI ====================
 
@@ -2301,21 +2415,7 @@ function renderRulesPanel(rules) {
       const idx = rules.findIndex(r => r.id === btn.dataset.ruleDelete);
       if (idx < 0) return;
       const ruleName = rules[idx].name || '此规则';
-      const overlay = document.createElement('div');
-      overlay.className = 'modal';
-      overlay.setAttribute('role', 'dialog');
-      overlay.setAttribute('aria-modal', 'true');
-      overlay.setAttribute('aria-label', '确认删除规则');
-      overlay.style.display = 'flex';
-      overlay.innerHTML = `<div class="modal-content" style="max-width:340px;text-align:center;"><p style="margin:0 0 16px;font-size:13px;color:var(--text);">确定删除规则「${escapeHtml(ruleName)}」吗？此操作不可恢复。</p><div style="display:flex;gap:8px;justify-content:center;"><button class="action-btn" id="_ruleDelCancel">取消</button><button class="action-btn primary" id="_ruleDelOk" style="background:var(--red);border-color:var(--red);">删除</button></div></div>`;
-      document.body.appendChild(overlay);
-      const confirmed = await new Promise(resolve => {
-        overlay.querySelector('#_ruleDelCancel').addEventListener('click', () => resolve(false));
-        overlay.querySelector('#_ruleDelOk').addEventListener('click', () => resolve(true));
-        overlay.addEventListener('click', (e) => { if (e.target === overlay) resolve(false); });
-        overlay.querySelector('#_ruleDelOk').focus();
-      });
-      overlay.remove();
+      const confirmed = await showConfirm(`确定删除规则「${ruleName}」吗？此操作不可恢复。`, { okLabel: '删除', danger: true });
       if (!confirmed) return;
       rules.splice(idx, 1);
       await _saveRulesFromUI(rules);
@@ -2342,7 +2442,7 @@ function openRuleEditor(existingRule) {
   const action = rule.action || {};
 
   editor.style.display = 'block';
-  setupModalFocusTrap(editor, () => { editor.style.display = 'none'; if (editor._returnFocus) editor._returnFocus.focus(); });
+  setupModalFocusTrap(editor, () => { editor.style.display = 'none'; teardownModalFocusTrap(editor); });
   editor.innerHTML = `
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:var(--space-3);">
       <strong>${isNew ? '新建规则' : '编辑规则'}</strong>
@@ -2649,7 +2749,7 @@ async function exportCloudData() {
   try {
     await initDataSync();
     if (!(await cachedCheckConnection())) {
-      setNote('后端未连接，无法导出云端数据', 'danger');
+      setNote(notConnectedText('后端未连接，无法导出云端数据'), 'danger');
       log('云端导出失败：后端未连接');
       return;
     }
@@ -2713,31 +2813,22 @@ async function handleImportFile(e) {
       return;
     }
 
-    // 合并策略：本地优先，新数据追加
-    const { browsingData = [] } = await chrome.storage.local.get('browsingData');
-    const existingKeys = new Set(browsingData.map(r => `${r.url}-${r.visitTime}`));
-    let added = 0;
-    for (const record of importedRecords) {
-      const key = `${record.url}-${record.visitTime}`;
-      if (!existingKeys.has(key)) {
-        // 补充可能缺失的字段
-        if (!record.domain && record.url) {
-          try { record.domain = new URL(record.url).hostname.replace(/^www\./, ''); } catch {}
-        }
-        if (!record.category) record.category = 'other';
-        if (!record.date && record.visitTime) {
-          record.date = toLocalDate(record.visitTime);
-        }
-        browsingData.push(record);
-        existingKeys.add(key);
-        added++;
-      }
+    // 校验并修复导入数据，隔离脏记录（防止导入损坏数据污染主数据）
+    const sanitized = sanitizeBrowsingRecords(importedRecords);
+    if (sanitized.corrupted || !sanitized.records.length) {
+      throw new Error(`文件中的记录全部无效（${sanitized.dropped} 条被拒绝）`);
     }
 
-    await chrome.storage.local.set({ browsingData });
-    importNote.textContent = `导入完成：新增 ${added} 条，跳过 ${importedRecords.length - added} 条重复`;
+    // 合并策略：本地优先，新数据追加（只增不减）
+    const { browsingData = [] } = await chrome.storage.local.get('browsingData');
+    const merged = mergeBrowsingRecords(browsingData, sanitized.records);
+    await chrome.storage.local.set({ browsingData: merged.records });
+
+    const repairNote = sanitized.repaired ? `，修复 ${sanitized.repaired} 条` : '';
+    const dropNote = sanitized.dropped ? `，拒绝 ${sanitized.dropped} 条无效记录` : '';
+    importNote.textContent = `导入完成：新增 ${merged.added} 条，跳过 ${merged.skipped} 条重复${repairNote}${dropNote}`;
     importNote.className = 'note visible success';
-    log(`数据导入完成：+${added} / ${importedRecords.length}`);
+    log(`数据导入完成：+${merged.added} / ${sanitized.records.length}（拒绝 ${sanitized.dropped}）`);
     setTimeout(() => importNote.classList.remove('visible'), 5000);
     await refreshDashboard();
   } catch (error) {
@@ -2751,24 +2842,10 @@ async function handleImportFile(e) {
 }
 
 async function clearLocalData() {
-  const overlay = document.createElement('div');
-  overlay.className = 'modal';
-  overlay.setAttribute('role', 'dialog');
-  overlay.setAttribute('aria-modal', 'true');
-  overlay.setAttribute('aria-label', '确认清空数据');
-  overlay.style.display = 'flex';
-  overlay.innerHTML = `<div class="modal-content" style="max-width:340px;text-align:center;"><p style="margin:0 0 16px;font-size:13px;color:var(--text);">确定清空本地浏览数据吗？此操作不可恢复。</p><div style="display:flex;gap:8px;justify-content:center;"><button class="action-btn" id="_clearCancel">取消</button><button class="action-btn primary" id="_clearOk" style="background:var(--red);border-color:var(--red);">清空</button></div></div>`;
-  document.body.appendChild(overlay);
-  const confirmed = await new Promise(resolve => {
-    overlay.querySelector('#_clearCancel').addEventListener('click', () => resolve(false));
-    overlay.querySelector('#_clearOk').addEventListener('click', () => resolve(true));
-    overlay.addEventListener('click', (e) => { if (e.target === overlay) resolve(false); });
-    overlay.querySelector('#_clearOk').focus();
-  });
-  overlay.remove();
+  const confirmed = await showConfirm('确定清空本地浏览数据吗？自动备份仍会保留，可在「数据健康与备份」中恢复。', { okLabel: '清空', danger: true });
   if (!confirmed) return;
   await chrome.storage.local.set({ browsingData: [] });
-  setNote('本地数据已清空', 'success');
+  setNote('本地数据已清空（自动备份仍保留，可在「数据健康与备份」恢复）', 'success');
   log('本地浏览数据已清空');
   await refreshDashboard();
 }
@@ -2817,21 +2894,7 @@ document.getElementById('accentColorInput')?.addEventListener('input', (e) => { 
 document.getElementById('fontSizeInput')?.addEventListener('change', (e) => { const html = document.documentElement; if (e.target.value !== 'medium') html.setAttribute('data-font-size', e.target.value); else html.removeAttribute('data-font-size'); });
 document.getElementById('chartSchemeInput')?.addEventListener('change', (e) => { const html = document.documentElement; if (e.target.value !== 'default') html.setAttribute('data-chart-scheme', e.target.value); else html.removeAttribute('data-chart-scheme'); invalidateChartPalette(); });
 document.getElementById('clearNotificationHistoryBtn')?.addEventListener('click', async () => {
-  const overlay = document.createElement('div');
-  overlay.className = 'modal';
-  overlay.setAttribute('role', 'dialog');
-  overlay.setAttribute('aria-modal', 'true');
-  overlay.setAttribute('aria-label', '确认清空通知历史');
-  overlay.style.display = 'flex';
-  overlay.innerHTML = `<div class="modal-content" style="max-width:340px;text-align:center;"><p style="margin:0 0 16px;font-size:13px;color:var(--text);">确定清空所有通知历史吗？</p><div style="display:flex;gap:8px;justify-content:center;"><button class="action-btn" id="_notifClearCancel">取消</button><button class="action-btn primary" id="_notifClearOk" style="background:var(--red);border-color:var(--red);">清空</button></div></div>`;
-  document.body.appendChild(overlay);
-  const confirmed = await new Promise(resolve => {
-    overlay.querySelector('#_notifClearCancel').addEventListener('click', () => resolve(false));
-    overlay.querySelector('#_notifClearOk').addEventListener('click', () => resolve(true));
-    overlay.addEventListener('click', (e) => { if (e.target === overlay) resolve(false); });
-    overlay.querySelector('#_notifClearOk').focus();
-  });
-  overlay.remove();
+  const confirmed = await showConfirm('确定清空所有通知历史吗？', { okLabel: '清空', danger: true });
   if (!confirmed) return;
   await chrome.storage.local.set({ notificationHistory: '' });
   renderNotificationHistory();
@@ -2892,6 +2955,7 @@ window.addEventListener('beforeunload', () => {
   if (hourlyChart) { hourlyChart.destroy(); hourlyChart = null; }
   if (attentionChart) { attentionChart.destroy(); attentionChart = null; }
   if (habitTrendChart) { habitTrendChart.destroy(); habitTrendChart = null; }
+  destroyAIReportChart();
   if (_domainTrendChart) { _domainTrendChart.destroy(); _domainTrendChart = null; }
   if (_timelineChart) { _timelineChart.destroy(); _timelineChart = null; }
   clearTimeout(_focusTimer);

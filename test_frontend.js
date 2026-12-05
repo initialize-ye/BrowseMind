@@ -68,14 +68,14 @@ function loadModule(filename, extraGlobals = {}, returnExpr) {
 }
 
 const dpExports = loadModule('dataProcessor.js', {},
-  '{ DataProcessor, WebsiteClassifier, StatisticsAnalyzer, LocalAdvancedAnalyzer }');
+  '{ DataProcessor, WebsiteClassifier, StatisticsAnalyzer, LocalAdvancedAnalyzer, isTrackableTabUrl, STORAGE_QUOTA_BYTES, BACKUP_MAX_SNAPSHOTS, BACKUP_BUDGET_BYTES, BACKUP_MIN_INTERVAL_MS, BACKUP_CHANGE_THRESHOLD, QUOTA_WARN_RATIO, QUOTA_CRITICAL_RATIO, estimateUtf8Bytes, estimateJsonBytes, computeRecordsChecksum, sanitizeBrowsingRecords, packRecordsForBackup, unpackRecordsFromBackup, buildBackupSnapshot, verifyBackupSnapshot, shouldCreateBackup, planBackupRetention, computeStorageLevel, mergeBrowsingRecords }');
 const dsExports = loadModule('dataSync.js', {
   chrome,
   fetch: () => Promise.resolve({ ok: true, json: () => Promise.resolve({}) }),
   module: { exports: {} },
   crypto: { randomUUID: () => 'test-uuid' },
   _toLocalDate: function(ts) { const d = new Date(ts); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; }
-}, '{ compressRecords, decompressRecords, formatDuration, validateBrowsingData, getPreferences }');
+}, '{ compressRecords, decompressRecords, formatDuration, validateBrowsingData, getPreferences, normalizeApiBaseUrl, isInsecureApiBaseUrl, DEFAULT_API_BASE_URL, buildDiagnosis, classifyHttpStatus, classifyFetchError, classifyErrorMessage, diagnoseConnection, formatDiagnosisText, renderDiagnosisHtml, describeSyncFailure, computeBackoffDelay, recordAutoSyncFailure, clearAutoSyncFailure, shouldAutoSyncNow, AUTO_SYNC_BACKOFF_BASE_MS, AUTO_SYNC_BACKOFF_MAX_MS, DIAGNOSIS_TIMEOUT_MS }');
 
 // 本地日期工具（与 dataProcessor.js / dataSync.js 保持一致）
 function _toLocalDate(ts) {
@@ -95,19 +95,57 @@ const bgSandbox = {
   Response: class Response {},
   // Provide symbols that background.js now imports via ES modules
   WebsiteClassifier: dpExports.WebsiteClassifier,
+  isTrackableTabUrl: dpExports.isTrackableTabUrl,
   _toLocalDate: _toLocalDate,
+  STORAGE_QUOTA_BYTES: dpExports.STORAGE_QUOTA_BYTES,
+  BACKUP_MAX_SNAPSHOTS: dpExports.BACKUP_MAX_SNAPSHOTS,
+  BACKUP_BUDGET_BYTES: dpExports.BACKUP_BUDGET_BYTES,
+  BACKUP_MIN_INTERVAL_MS: dpExports.BACKUP_MIN_INTERVAL_MS,
+  BACKUP_CHANGE_THRESHOLD: dpExports.BACKUP_CHANGE_THRESHOLD,
+  QUOTA_WARN_RATIO: dpExports.QUOTA_WARN_RATIO,
+  QUOTA_CRITICAL_RATIO: dpExports.QUOTA_CRITICAL_RATIO,
+  estimateJsonBytes: dpExports.estimateJsonBytes,
+  sanitizeBrowsingRecords: dpExports.sanitizeBrowsingRecords,
+  buildBackupSnapshot: dpExports.buildBackupSnapshot,
+  verifyBackupSnapshot: dpExports.verifyBackupSnapshot,
+  shouldCreateBackup: dpExports.shouldCreateBackup,
+  planBackupRetention: dpExports.planBackupRetention,
+  computeStorageLevel: dpExports.computeStorageLevel,
+  mergeBrowsingRecords: dpExports.mergeBrowsingRecords,
   DataSync: dsExports.DataSync || (class DataSync { constructor() {} }),
-  getPreferences: dsExports.getPreferences
+  getPreferences: dsExports.getPreferences,
+  DEFAULT_PREFERENCES: dsExports.DEFAULT_PREFERENCES || {}
 };
 const bgCtx = vm.createContext(bgSandbox);
 vm.runInContext(bgCode, bgCtx);
 const bgContext = {
   recordKey: bgSandbox.recordKey,
   parseListString: bgSandbox.parseListString,
-  isInQuietHours: bgSandbox.isInQuietHours
+  isInQuietHours: bgSandbox.isInQuietHours,
+  startTrackingTab: bgSandbox.startTrackingTab
 };
 
-const dpContext = { DataProcessor: dpExports.DataProcessor, WebsiteClassifier: dpExports.WebsiteClassifier, StatisticsAnalyzer: dpExports.StatisticsAnalyzer, LocalAdvancedAnalyzer: dpExports.LocalAdvancedAnalyzer };
+const dpContext = {
+  DataProcessor: dpExports.DataProcessor, WebsiteClassifier: dpExports.WebsiteClassifier,
+  StatisticsAnalyzer: dpExports.StatisticsAnalyzer, LocalAdvancedAnalyzer: dpExports.LocalAdvancedAnalyzer,
+  STORAGE_QUOTA_BYTES: dpExports.STORAGE_QUOTA_BYTES,
+  BACKUP_MAX_SNAPSHOTS: dpExports.BACKUP_MAX_SNAPSHOTS,
+  BACKUP_BUDGET_BYTES: dpExports.BACKUP_BUDGET_BYTES,
+  BACKUP_MIN_INTERVAL_MS: dpExports.BACKUP_MIN_INTERVAL_MS,
+  BACKUP_CHANGE_THRESHOLD: dpExports.BACKUP_CHANGE_THRESHOLD,
+  estimateUtf8Bytes: dpExports.estimateUtf8Bytes,
+  estimateJsonBytes: dpExports.estimateJsonBytes,
+  computeRecordsChecksum: dpExports.computeRecordsChecksum,
+  sanitizeBrowsingRecords: dpExports.sanitizeBrowsingRecords,
+  packRecordsForBackup: dpExports.packRecordsForBackup,
+  unpackRecordsFromBackup: dpExports.unpackRecordsFromBackup,
+  buildBackupSnapshot: dpExports.buildBackupSnapshot,
+  verifyBackupSnapshot: dpExports.verifyBackupSnapshot,
+  shouldCreateBackup: dpExports.shouldCreateBackup,
+  planBackupRetention: dpExports.planBackupRetention,
+  computeStorageLevel: dpExports.computeStorageLevel,
+  mergeBrowsingRecords: dpExports.mergeBrowsingRecords
+};
 const dsContext = { compressRecords: dsExports.compressRecords, decompressRecords: dsExports.decompressRecords, formatDuration: dsExports.formatDuration, validateBrowsingData: dsExports.validateBrowsingData, getPreferences: dsExports.getPreferences };
 
 // ==================== Test Framework ====================
@@ -385,7 +423,7 @@ test('validateBrowsingData() handles non-array input', () => {
 test('getPreferences() returns defaults when storage is empty', async () => {
   chrome.storage.local._data = {};
   const prefs = await dsContext.getPreferences();
-  assertEqual(prefs.apiBaseUrl, 'http://119.29.55.112:8000', 'Default API URL');
+  assertEqual(prefs.apiBaseUrl, dsExports.DEFAULT_API_BASE_URL, 'Default API URL');
   assertEqual(prefs.autoSyncEnabled, true, 'Default autoSyncEnabled');
   assertEqual(prefs.dataRetentionDays, 7, 'Default dataRetentionDays');
   assertEqual(prefs.analysisDays, 7, 'Default analysisDays');
@@ -408,7 +446,7 @@ test('getPreferences() coerces booleans correctly', async () => {
 test('getPreferences() handles null values', async () => {
   chrome.storage.local._data = { apiBaseUrl: null, analysisDays: null };
   const prefs = await dsContext.getPreferences();
-  assertEqual(prefs.apiBaseUrl, 'http://119.29.55.112:8000', 'null apiBaseUrl should use default');
+  assertEqual(prefs.apiBaseUrl, dsExports.DEFAULT_API_BASE_URL, 'null apiBaseUrl should use default');
   assertEqual(prefs.analysisDays, 7, 'null analysisDays should use default');
 });
 
@@ -784,7 +822,444 @@ test('isInQuietHours() handles midnight-crossing range', () => {
   bgSandbox.Date = origDate;
 });
 
+// ==================== API 地址 ====================
+console.log('\n=== API Base URL ===');
+
+test('DEFAULT_API_BASE_URL 是合法的 http(s) 地址', () => {
+  const url = dsExports.DEFAULT_API_BASE_URL;
+  assert(/^https?:\/\/.+/.test(url), '默认地址必须是 http(s) 协议');
+  // 自用部署允许 IP + 明文 HTTP；安全提示由 isInsecureApiBaseUrl() 在设置页给出
+  assert(!/\/$/.test(url), '默认地址不应以斜杠结尾');
+});
+
+test('normalizeApiBaseUrl() 去除空白与末尾斜杠', () => {
+  assertEqual(dsExports.normalizeApiBaseUrl('  https://api.example.com/  '), 'https://api.example.com', '应去除空白和末尾斜杠');
+  assertEqual(dsExports.normalizeApiBaseUrl('https://api.example.com///'), 'https://api.example.com', '应去除多个末尾斜杠');
+  assertEqual(dsExports.normalizeApiBaseUrl(''), dsExports.DEFAULT_API_BASE_URL, '空值应回退默认地址');
+  assertEqual(dsExports.normalizeApiBaseUrl(null), dsExports.DEFAULT_API_BASE_URL, 'null 应回退默认地址');
+});
+
+test('isInsecureApiBaseUrl() 仅标记非本机的明文 HTTP', () => {
+  assertEqual(dsExports.isInsecureApiBaseUrl('http://119.29.55.112:8000'), true, '公网 IP 的 HTTP 应标记为不安全');
+  assertEqual(dsExports.isInsecureApiBaseUrl('https://api.example.com'), false, 'https 不应标记');
+  assertEqual(dsExports.isInsecureApiBaseUrl('http://localhost:8000'), false, '本机开发地址不标记');
+  assertEqual(dsExports.isInsecureApiBaseUrl('http://127.0.0.1:8000'), false, '127.0.0.1 不标记');
+});
+
+test('background 不追踪扩展自身页面', () => {
+  delete chrome.storage.local._data._activeTab;
+  bgContext.startTrackingTab({ id: 2, url: 'chrome-extension://abcdef/popup.html', title: 'popup' });
+  assertEqual(chrome.storage.local._data._activeTab, undefined, '扩展页面不应被追踪');
+});
+
+test('background 正常追踪普通网页', () => {
+  delete chrome.storage.local._data._activeTab;
+  bgContext.startTrackingTab({ id: 3, url: 'https://github.com', title: 'GitHub' });
+  assert(chrome.storage.local._data._activeTab, '普通网页应被追踪');
+  assertEqual(chrome.storage.local._data._activeTab.url, 'https://github.com', '应记录 URL');
+});
+
+// ==================== 上架合规：标签页 URL 判定 ====================
+console.log('\n=== Compliance: Trackable Tab URL ===');
+
+test('isTrackableTabUrl() 只允许 http/https/file 页面', () => {
+  assertEqual(dpExports.isTrackableTabUrl('https://github.com'), true, 'https 应可追踪');
+  assertEqual(dpExports.isTrackableTabUrl('http://example.com'), true, 'http 应可追踪');
+  assertEqual(dpExports.isTrackableTabUrl('file:///tmp/a.html'), true, 'file 应可追踪');
+});
+
+test('isTrackableTabUrl() 过滤扩展自身与浏览器内部页面', () => {
+  assertEqual(dpExports.isTrackableTabUrl('chrome-extension://abc/popup.html'), false, '扩展页面不可追踪');
+  assertEqual(dpExports.isTrackableTabUrl('chrome://extensions'), false, 'chrome:// 不可追踪');
+  assertEqual(dpExports.isTrackableTabUrl('devtools://devtools/bundled/inspector.html'), false, 'devtools 不可追踪');
+  assertEqual(dpExports.isTrackableTabUrl('about:blank'), false, 'about: 不可追踪');
+  assertEqual(dpExports.isTrackableTabUrl('view-source:https://a.com'), false, 'view-source 不可追踪');
+  assertEqual(dpExports.isTrackableTabUrl(''), false, '空 URL 不可追踪');
+  assertEqual(dpExports.isTrackableTabUrl(null), false, 'null 不可追踪');
+  assertEqual(dpExports.isTrackableTabUrl('not-a-url'), false, '非法 URL 不可追踪');
+});
+
+// ==================== 连接诊断 ====================
+console.log('\n=== Connection Diagnosis ===');
+
+// 异步测试收集器（在文件末尾统一 await 后再输出汇总）
+const _asyncTests = [];
+function asyncTest(name, fn) { _asyncTests.push({ name, fn }); }
+
+test('buildDiagnosis() 返回结构化结果且未知 code 回退 UNKNOWN', () => {
+  const d = dsExports.buildDiagnosis('PORT_UNREACHABLE', { endpoint: 'http://x:8000/health', latencyMs: 12 });
+  assertEqual(d.ok, false, '非 OK 必须 ok=false');
+  assertEqual(d.code, 'PORT_UNREACHABLE', 'code 应保留');
+  assert(d.title && d.detail && d.suggestion, '必须带中文标题/细节/建议');
+  assertEqual(d.latencyMs, 12, '覆盖字段应生效');
+  assertEqual(dsExports.buildDiagnosis('NOT_A_REAL_CODE').code, 'UNKNOWN', '未知 code 应回退');
+  assertEqual(dsExports.buildDiagnosis('OK').ok, true, 'OK 时 ok=true');
+});
+
+test('classifyHttpStatus() 区分 401/403/404/429/5xx 与正常响应', () => {
+  assertEqual(dsExports.classifyHttpStatus(200).code, 'OK', '200 应为 OK');
+  assertEqual(dsExports.classifyHttpStatus(401).code, 'AUTH_FAILED', '401 应为鉴权问题');
+  assertEqual(dsExports.classifyHttpStatus(403, 'forbidden').code, 'AUTH_FAILED', '普通 403 归为鉴权问题');
+  assertEqual(dsExports.classifyHttpStatus(403, '检测到明文 HTTP 传输，必须通过 HTTPS').code, 'HTTPS_REQUIRED', '提到 HTTPS/明文的 403 应为 HTTPS 不匹配');
+  assertEqual(dsExports.classifyHttpStatus(404).code, 'NOT_FOUND', '404 应为接口不存在');
+  assertEqual(dsExports.classifyHttpStatus(429).code, 'RATE_LIMITED', '429 应为限流');
+  assertEqual(dsExports.classifyHttpStatus(500).code, 'SERVER_ERROR', '500 应为服务端错误');
+  assertEqual(dsExports.classifyHttpStatus(503, '{"database":"error"}').code, 'SERVER_ERROR', '健康检查 503 应为服务端错误');
+  assertEqual(dsExports.classifyHttpStatus(422).code, 'BAD_REQUEST', '422 应为请求格式问题');
+});
+
+test('classifyFetchError() 区分超时/离线/证书/DNS/端口不通', () => {
+  const abort = Object.assign(new Error('The user aborted a request.'), { name: 'AbortError' });
+  assertEqual(dsExports.classifyFetchError(abort).code, 'TIMEOUT', 'AbortError 应为超时');
+  assertEqual(dsExports.classifyFetchError(new TypeError('Failed to fetch'), { online: false }).code, 'OFFLINE', '离线时应为 OFFLINE');
+  assertEqual(dsExports.classifyFetchError(new TypeError('Failed to fetch')).code, 'PORT_UNREACHABLE', '默认应归为端口不通');
+  assertEqual(dsExports.classifyFetchError(new Error('ERR_CERT_AUTHORITY_INVALID')).code, 'TLS_ERROR', '证书错误应识别');
+  assertEqual(dsExports.classifyFetchError(new Error('getaddrinfo ENOTFOUND api.example.com')).code, 'DNS_FAILED', 'DNS 失败应识别');
+});
+
+test('classifyErrorMessage() 从同步错误文案推断原因', () => {
+  assertEqual(dsExports.classifyErrorMessage('上传失败: 401 - unauthorized').code, 'AUTH_FAILED', '401 文案应归为鉴权');
+  assertEqual(dsExports.classifyErrorMessage('上传失败: 500 - boom').code, 'SERVER_ERROR', '500 文案应归为服务端错误');
+  assertEqual(dsExports.classifyErrorMessage('Failed to fetch').code, 'PORT_UNREACHABLE', 'Failed to fetch 应归为端口不通');
+  assertEqual(dsExports.classifyErrorMessage('The operation timed out').code, 'TIMEOUT', '超时文案应识别');
+  assertEqual(dsExports.classifyErrorMessage('某种没见过的错误').code, 'UNKNOWN', '无法判断时回退 UNKNOWN');
+});
+
+test('describeSyncFailure() 明确告知本地数据完好', () => {
+  const info = dsExports.describeSyncFailure(new Error('上传失败: 500 - boom'));
+  assertEqual(info.localDataIntact, true, '必须标记本地数据完好');
+  assert(info.message.includes('本地数据完好'), '文案必须说明本地数据完好');
+  assertEqual(info.diagnosis.code, 'SERVER_ERROR', '应附带诊断结果');
+});
+
+test('formatDiagnosisText()/renderDiagnosisHtml() 输出安全文本', () => {
+  const diag = dsExports.buildDiagnosis('PORT_UNREACHABLE', { endpoint: 'http://x:8000/health', raw: '<img src=x onerror=alert(1)>' });
+  const text = dsExports.formatDiagnosisText(diag);
+  assert(text.includes('无法连接到服务器'), '文本应含标题');
+  assert(text.includes('怎么修'), '文本应含修复建议');
+  const html = dsExports.renderDiagnosisHtml(diag);
+  assert(!html.includes('<img'), '原始字段中的标签必须被转义，不能形成真实元素');
+  assert(html.includes('&lt;img'), '应使用 escapeHtml 转义');
+  assertEqual(dsExports.renderDiagnosisHtml(null), '', '空诊断返回空串');
+});
+
+test('computeBackoffDelay() 指数增长且有上限与抖动', () => {
+  assertEqual(dsExports.computeBackoffDelay(0, { jitter: 0 }), dsExports.AUTO_SYNC_BACKOFF_BASE_MS, '首次失败使用基础间隔');
+  assertEqual(dsExports.computeBackoffDelay(2, { jitter: 0 }), dsExports.AUTO_SYNC_BACKOFF_BASE_MS * 4, '应指数增长');
+  assertEqual(dsExports.computeBackoffDelay(50, { jitter: 0 }), dsExports.AUTO_SYNC_BACKOFF_MAX_MS, '应封顶');
+  const low = dsExports.computeBackoffDelay(3, { jitter: 0.2, random: 0 });
+  const high = dsExports.computeBackoffDelay(3, { jitter: 0.2, random: 1 });
+  assert(low < high, '抖动应产生区间');
+  assert(high <= dsExports.AUTO_SYNC_BACKOFF_MAX_MS, '抖动后仍不超过上限');
+  assert(low >= 1000, '不低于 1 秒');
+});
+
+asyncTest('diagnoseConnection() 健康检查通过时返回 OK', async () => {
+  const diag = await dsExports.diagnoseConnection('http://example.test:8000', {
+    fetchImpl: async () => ({ status: 200, ok: true, text: async () => '{"status":"ok"}' })
+  });
+  assertEqual(diag.ok, true, '健康检查通过应为 OK');
+  assertEqual(diag.code, 'OK', 'code 应为 OK');
+  assertEqual(diag.endpoint, 'http://example.test:8000/health', '应探测 /health');
+});
+
+asyncTest('diagnoseConnection() 区分端口不通与跨域被拒', async () => {
+  const portClosed = await dsExports.diagnoseConnection('http://119.29.55.112:8000', {
+    fetchImpl: async (_url, init) => {
+      if (init && init.mode === 'no-cors') throw new TypeError('Failed to fetch');
+      throw new TypeError('Failed to fetch');
+    }
+  });
+  assertEqual(portClosed.code, 'PORT_UNREACHABLE', '两次都失败应判定端口不通');
+  assert(portClosed.suggestion.includes('安全组') || portClosed.suggestion.includes('防火墙'), '建议应提到防火墙/安全组');
+
+  const cors = await dsExports.diagnoseConnection('http://119.29.55.112:8000', {
+    fetchImpl: async (_url, init) => {
+      if (init && init.mode === 'no-cors') return { status: 0, type: 'opaque' };
+      throw new TypeError('Failed to fetch');
+    }
+  });
+  assertEqual(cors.code, 'CORS_BLOCKED', 'no-cors 可达应判定跨域被拒');
+  assert(cors.suggestion.includes('ALLOWED_EXTENSION_IDS'), '建议应提到扩展 ID 白名单');
+});
+
+asyncTest('diagnoseConnection() 识别超时、离线与 HTTP 错误', async () => {
+  const timeout = await dsExports.diagnoseConnection('http://example.test:8000', {
+    fetchImpl: async () => { const e = new Error('aborted'); e.name = 'AbortError'; throw e; }
+  });
+  assertEqual(timeout.code, 'TIMEOUT', 'AbortError 应判定超时');
+
+  const offline = await dsExports.diagnoseConnection('http://example.test:8000', {
+    online: false,
+    fetchImpl: async () => { throw new TypeError('Failed to fetch'); }
+  });
+  assertEqual(offline.code, 'OFFLINE', '离线应判定 OFFLINE');
+
+  const serverError = await dsExports.diagnoseConnection('http://example.test:8000', {
+    fetchImpl: async () => ({ status: 503, ok: false, text: async () => '{"database":"error"}' })
+  });
+  assertEqual(serverError.code, 'SERVER_ERROR', '503 应判定服务端错误');
+  assertEqual(serverError.ok, false, '服务端错误时 ok=false');
+
+  const badUrl = await dsExports.diagnoseConnection('ftp://example.test');
+  assertEqual(badUrl.code, 'INVALID_URL', '非 http(s) 协议应判定地址无效');
+});
+
+asyncTest('自动同步退避：失败后拉长间隔、成功后清零', async () => {
+  await dsExports.clearAutoSyncFailure();
+  assertEqual(await dsExports.shouldAutoSyncNow(), true, '初始应允许同步');
+  const first = await dsExports.recordAutoSyncFailure(1000);
+  assertEqual(first.attempt, 1, '失败次数应递增');
+  const base = dsExports.AUTO_SYNC_BACKOFF_BASE_MS;
+  assert(first.delayMs >= base * 0.8 && first.delayMs <= base * 1.2, '首次失败应在基础间隔 ±20% 抖动区间内');
+  assertEqual(await dsExports.shouldAutoSyncNow(1500), false, '退避窗口内不应同步');
+  assertEqual(await dsExports.shouldAutoSyncNow(first.nextRetryAt + 1), true, '退避窗口结束后应允许同步');
+  const second = await dsExports.recordAutoSyncFailure(1000);
+  assertEqual(second.attempt, 2, '失败次数应继续递增');
+  await dsExports.clearAutoSyncFailure();
+  assertEqual(await dsExports.shouldAutoSyncNow(1000), true, '清零后立即允许同步');
+});
+
+// ==================== 数据可靠性：完整性 / 备份 / 恢复 ====================
+console.log('\n=== 数据完整性 ===');
+
+test('estimateUtf8Bytes() 正确计算 ASCII / 中文 / Emoji 字节数', () => {
+  assertEqual(dpContext.estimateUtf8Bytes('abc'), 3, 'ASCII 每字符 1 字节');
+  assertEqual(dpContext.estimateUtf8Bytes('中文'), 6, '中文每字符 3 字节');
+  assertEqual(dpContext.estimateUtf8Bytes('😀'), 4, '代理对应计 4 字节');
+  assertEqual(dpContext.estimateUtf8Bytes(''), 0, '空串为 0');
+  assertEqual(dpContext.estimateUtf8Bytes(null), 0, '非字符串安全返回 0');
+});
+
+test('sanitizeBrowsingRecords() 隔离损坏记录并修复缺失字段', () => {
+  const result = dpContext.sanitizeBrowsingRecords([
+    { url: 'https://a.com', visitTime: 1700000000000, duration: 10, domain: 'a.com', category: 'tools', date: '2023-11-14', title: 'A' },
+    null,
+    { title: 'no url', visitTime: 1700000000000 },
+    { url: 'https://b.com', visitTime: 'abc' },
+    { url: 'https://c.com', visitTime: 1700000000000 } // 缺 date/domain/category/title/duration
+  ]);
+  assertEqual(result.corrupted, false, '数组输入不应标记 corrupted');
+  assertEqual(result.dropped, 3, '应隔离 3 条无效记录');
+  assertEqual(result.records.length, 2, '应保留 2 条有效记录');
+  assertEqual(result.repaired, 1, '只有缺字段那条被修复');
+  assert(result.reasons.not_object === 1, '应记录 not_object 原因');
+  assert(result.reasons.missing_url === 1, '应记录 missing_url 原因');
+  assert(result.reasons.invalid_visitTime === 1, '应记录 invalid_visitTime 原因');
+  const fixed = result.records[1];
+  assertEqual(fixed.category, 'other', '缺失分类应补 other');
+  assertEqual(fixed.domain, 'c.com', '缺失域名应从 URL 提取');
+  assertEqual(fixed.duration, 0, '缺失时长应补 0');
+  assertEqual(fixed.title, '', '缺失标题应补空串');
+  assert(/^\d{4}-\d{2}-\d{2}$/.test(fixed.date), '缺失日期应按 visitTime 补齐');
+});
+
+test('sanitizeBrowsingRecords() 对非数组输入标记 corrupted 且不抛错', () => {
+  const result = dpContext.sanitizeBrowsingRecords({ nope: true });
+  assertEqual(result.corrupted, true, '非数组应标记 corrupted');
+  assertEqual(result.records.length, 0, '不应产出记录');
+  assertEqual(dpContext.sanitizeBrowsingRecords(undefined).corrupted, true, 'undefined 也应安全');
+});
+
+test('sanitizeBrowsingRecords() 不修改原始对象', () => {
+  const raw = { url: 'https://a.com', visitTime: 1700000000000 };
+  dpContext.sanitizeBrowsingRecords([raw]);
+  assert(raw.category === undefined, '原始记录不应被就地修改');
+});
+
+test('computeRecordsChecksum() 对内容敏感且顺序敏感', () => {
+  const a = [{ url: 'https://a.com', visitTime: 1, duration: 5 }];
+  const b = [{ url: 'https://a.com', visitTime: 1, duration: 6 }];
+  const two = [
+    { url: 'https://a.com', visitTime: 1, duration: 5 },
+    { url: 'https://b.com', visitTime: 2, duration: 5 }
+  ];
+  assertEqual(dpContext.computeRecordsChecksum(a), dpContext.computeRecordsChecksum([{ ...a[0] }]), '相同内容校验和一致');
+  assert(dpContext.computeRecordsChecksum(a) !== dpContext.computeRecordsChecksum(b), '时长变化应改变校验和');
+  assert(dpContext.computeRecordsChecksum(two) !== dpContext.computeRecordsChecksum([...two].reverse()), '顺序变化应改变校验和');
+  assertEqual(dpContext.computeRecordsChecksum(a), dpContext.computeRecordsChecksum([{ u: 'https://a.com', v: 1, s: 5 }]), '压缩键名与完整键名应算出同一校验和');
+  assertEqual(dpContext.computeRecordsChecksum([]), dpContext.computeRecordsChecksum(null), '空与非数组一致');
+});
+
+console.log('\n=== 备份快照 ===');
+
+test('packRecordsForBackup() / unpackRecordsFromBackup() 完整往返', () => {
+  const records = [
+    { url: 'https://a.com/x', title: '标题', domain: 'a.com', category: 'coding', visitTime: 1700000000000, duration: 42, date: '2023-11-14' }
+  ];
+  const packed = dpContext.packRecordsForBackup(records);
+  assert(packed[0].u === 'https://a.com/x' && packed[0].v === 1700000000000, '应使用短键名');
+  assertDeepEqual(dpContext.unpackRecordsFromBackup(packed), records, '往返后字段应完全一致');
+});
+
+test('buildBackupSnapshot() + verifyBackupSnapshot() 校验通过并还原', () => {
+  const records = [
+    { url: 'https://a.com', title: 'A', domain: 'a.com', category: 'tools', visitTime: 1700000000000, duration: 10, date: '2023-11-14' },
+    { url: 'https://b.com', title: 'B', domain: 'b.com', category: 'other', visitTime: 1700000001000, duration: 0, date: '2023-11-14' }
+  ];
+  const snapshot = dpContext.buildBackupSnapshot(records, 12345);
+  assertEqual(snapshot.version, 1, '快照版本应为 1');
+  assertEqual(snapshot.createdAt, 12345, '应记录创建时间');
+  assertEqual(snapshot.count, 2, '应记录条数');
+  assert(snapshot.bytes > 0, '应记录体积');
+  assertEqual(snapshot.checksum.length, 8, '校验和应为 8 位十六进制');
+
+  const verified = dpContext.verifyBackupSnapshot(snapshot);
+  assertEqual(verified.ok, true, '未被篡改的快照应校验通过');
+  assertEqual(verified.count, 2, '应还原 2 条');
+  assertDeepEqual(verified.records, records, '还原记录应与原始一致');
+});
+
+test('verifyBackupSnapshot() 识别篡改与结构损坏', () => {
+  const snapshot = dpContext.buildBackupSnapshot([{ url: 'https://a.com', visitTime: 1, duration: 10, date: '2023-11-14' }], 1);
+  const tampered = { ...snapshot, records: [{ u: 'https://evil.com', v: 1, s: 10, dt: '2023-11-14' }] };
+  assertEqual(dpContext.verifyBackupSnapshot(tampered).ok, false, '篡改内容应校验失败');
+  assertEqual(dpContext.verifyBackupSnapshot(tampered).reason, 'checksum_mismatch', '应报告校验和不匹配');
+  assertEqual(dpContext.verifyBackupSnapshot(null).reason, 'not_object', 'null 应报 not_object');
+  assertEqual(dpContext.verifyBackupSnapshot({ checksum: 'x' }).reason, 'records_not_array', '缺 records 应报 records_not_array');
+  assertEqual(dpContext.verifyBackupSnapshot({ records: [] }).reason, 'missing_checksum', '缺校验和应报 missing_checksum');
+  assertEqual(dpContext.verifyBackupSnapshot(null).records.length, 0, '失败时不应产出记录');
+});
+
+test('shouldCreateBackup() 按防抖与变化量阈值决策', () => {
+  const now = 1_000_000_000;
+  assertEqual(dpContext.shouldCreateBackup({ hasBackup: false, currentCount: 10 }, now).reason, 'no_backup', '无备份时应立即备份');
+  assertEqual(dpContext.shouldCreateBackup({ hasBackup: true, currentCount: 0 }, now).should, false, '无数据时不应备份');
+  const notDue = dpContext.shouldCreateBackup({ hasBackup: true, lastBackupAt: now - 1000, lastBackupCount: 100, currentCount: 120 }, now);
+  assertEqual(notDue.should, false, '间隔不足且变化量不足时应跳过');
+  assertEqual(notDue.reason, 'not_due', '原因应为 not_due');
+  const byChange = dpContext.shouldCreateBackup({ hasBackup: true, lastBackupAt: now - 1000, lastBackupCount: 100, currentCount: 100 + dpContext.BACKUP_CHANGE_THRESHOLD }, now);
+  assertEqual(byChange.should, true, '变化量达到阈值应备份');
+  assertEqual(byChange.reason, 'change_threshold', '原因应为 change_threshold');
+  const byInterval = dpContext.shouldCreateBackup({ hasBackup: true, lastBackupAt: now - dpContext.BACKUP_MIN_INTERVAL_MS, lastBackupCount: 100, currentCount: 101 }, now);
+  assertEqual(byInterval.should, true, '超过最小间隔应备份');
+  assertEqual(byInterval.reason, 'interval', '原因应为 interval');
+});
+
+test('planBackupRetention() 保留最近 N 份且不超预算', () => {
+  const mk = (createdAt, bytes) => ({ createdAt, bytes, count: 1, checksum: 'x', records: [] });
+  const list = [mk(1, 100), mk(2, 100), mk(3, 100), mk(4, 100)];
+  const plan = dpContext.planBackupRetention(list, 3, 10000);
+  assertEqual(plan.keep.length, 3, '应保留 3 份');
+  assertEqual(plan.keep[0].createdAt, 4, '应保留最新的');
+  assertEqual(plan.drop.length, 1, '应淘汰 1 份最旧');
+  assertEqual(plan.drop[0].createdAt, 1, '淘汰的应是最旧那份');
+
+  const tight = dpContext.planBackupRetention(list, 3, 250);
+  assertEqual(tight.keep.length, 2, '预算不足时只保留能放下的份数');
+  assert(tight.totalBytes <= 250, '总字节不得超过预算');
+
+  const single = dpContext.planBackupRetention([mk(9, 999999)], 3, 10);
+  assertEqual(single.keep.length, 1, '唯一备份即使超预算也必须保留');
+  assertEqual(dpContext.planBackupRetention(null).keep.length, 0, '非数组输入安全返回空');
+});
+
+test('computeStorageLevel() 配额水位判定', () => {
+  const q = dpContext.STORAGE_QUOTA_BYTES;
+  assertEqual(dpContext.computeStorageLevel(0, q), 'ok', '空存储为 ok');
+  assertEqual(dpContext.computeStorageLevel(q * 0.8, q), 'warning', '80% 应为 warning');
+  assertEqual(dpContext.computeStorageLevel(q * 0.95, q), 'critical', '95% 应为 critical');
+  assertEqual(dpContext.computeStorageLevel(q * 0.5), 'ok', '默认配额应为 10MB');
+});
+
+test('mergeBrowsingRecords() 只增不减并按 url+visitTime 去重', () => {
+  const existing = [{ url: 'https://a.com', visitTime: 1, duration: 5 }];
+  const incoming = [
+    { url: 'https://a.com', visitTime: 1, duration: 999 }, // 重复
+    { url: 'https://b.com', visitTime: 2, duration: 7 }
+  ];
+  const merged = dpContext.mergeBrowsingRecords(existing, incoming);
+  assertEqual(merged.added, 1, '应新增 1 条');
+  assertEqual(merged.skipped, 1, '应跳过 1 条重复');
+  assertEqual(merged.records.length, 2, '合并后共 2 条');
+  assertEqual(merged.records[0].duration, 5, '已有记录必须保持原值（不被覆盖）');
+  assertEqual(dpContext.mergeBrowsingRecords(null, null).records.length, 0, '非数组输入安全');
+});
+
+asyncTest('background: 写入丢失会记账并可从备份恢复', async () => {
+  const local = chrome.storage.local;
+  local._data = {};
+  const records = [
+    { url: 'https://a.com', title: 'A', domain: 'a.com', category: 'tools', visitTime: 1700000000000, duration: 10, date: '2023-11-14' },
+    { url: 'https://b.com', title: 'B', domain: 'b.com', category: 'other', visitTime: 1700000001000, duration: 20, date: '2023-11-14' }
+  ];
+
+  // 1) 备份
+  await local.set({ browsingData: records });
+  const created = await bgSandbox.createBackup('test', { force: true });
+  assertEqual(created.ok, true, '应成功创建备份');
+  assertEqual(created.count, 2, '备份应含 2 条');
+  assert(Array.isArray(local._data.browsingDataBackup), '应写入 browsingDataBackup 键');
+  assertEqual(local._data.browsingDataBackup.length, 1, '应保留 1 份快照');
+
+  // 2) 防抖：未到阈值不应重复备份
+  const skipped = await bgSandbox.createBackup('test');
+  assertEqual(skipped.skipped, true, '未到阈值应跳过备份');
+
+  // 3) 主数据损坏 → 自动恢复
+  await local.set({ browsingData: { broken: true } });
+  const check = await bgSandbox.ensureDataIntegrity('test');
+  assertEqual(check.action, 'restored', '结构损坏应触发自动恢复');
+  assertEqual(local._data.browsingData.length, 2, '恢复后应找回 2 条记录');
+
+  // 4) 数据丢失记账
+  await bgSandbox.recordDataLoss(7, 'storage_quota');
+  assertEqual(local._data.dataHealth.lostRecords, 7, '应累计丢失条数');
+  assertEqual(local._data.dataHealth.lossReason, 'storage_quota', '应记录丢失原因');
+
+  // 5) 健康状态可查询
+  const health = await bgSandbox.getDataHealth();
+  assertEqual(health.ok, true, '健康状态应可查询');
+  assertEqual(health.recordCount, 2, '应报告记录总数');
+  assertEqual(health.lostRecords, 7, '应报告丢失条数');
+  assertEqual(health.backupCount, 1, '应报告备份份数');
+  assertEqual(health.invalidBackups, 0, '备份应全部有效');
+  assertEqual(health.hasIssue, true, '有丢失时应标记异常');
+});
+
+asyncTest('background: 手动恢复为合并式，不覆盖已有数据', async () => {
+  const local = chrome.storage.local;
+  local._data = {};
+  await local.set({ browsingData: [{ url: 'https://a.com', visitTime: 1, duration: 5, date: '2023-11-14', domain: 'a.com', category: 'tools' }] });
+  await bgSandbox.createBackup('test', { force: true });
+
+  // 备份之后新增一条记录，再执行恢复
+  const current = local._data.browsingData.concat([{ url: 'https://new.com', visitTime: 2, duration: 9, date: '2023-11-14', domain: 'new.com', category: 'other' }]);
+  await local.set({ browsingData: current });
+
+  const restored = await bgSandbox.restoreFromBackup({ reason: 'test' });
+  assertEqual(restored.ok, true, '恢复应成功');
+  assertEqual(restored.added, 0, '备份内容已存在，不应新增');
+  assertEqual(local._data.browsingData.length, 2, '已有数据不得被覆盖或减少');
+  assertEqual(local._data.browsingData[1].url, 'https://new.com', '备份之后的新记录必须保留');
+});
+
+asyncTest('background: 空数据只告警不自动恢复', async () => {
+  const local = chrome.storage.local;
+  local._data = {};
+  await local.set({ browsingData: [{ url: 'https://a.com', visitTime: 1, duration: 5, date: '2023-11-14', domain: 'a.com', category: 'tools' }] });
+  await bgSandbox.createBackup('test', { force: true });
+  await local.set({ browsingData: [] });
+  const check = await bgSandbox.ensureDataIntegrity('test');
+  assertEqual(check.action, 'empty_with_backup', '空数据应只标记待恢复');
+  assertEqual(local._data.browsingData.length, 0, '不应擅自写回数据');
+  assertEqual(local._data.dataHealth.restoreAvailable, true, '应标记可恢复');
+});
+
 // ==================== Results ====================
+(async () => {
+for (const t of _asyncTests) {
+  try {
+    await t.fn();
+    passed++;
+    console.log(`  ✓ ${t.name}`);
+  } catch (e) {
+    failed++;
+    failures.push({ name: t.name, error: e.message });
+    console.log(`  ✗ ${t.name}: ${e.message}`);
+  }
+}
+
 console.log('\n' + '='.repeat(50));
 console.log(`Results: ${passed} passed, ${failed} failed`);
 if (failures.length > 0) {
@@ -794,3 +1269,4 @@ if (failures.length > 0) {
 console.log('='.repeat(50));
 
 process.exit(failed > 0 ? 1 : 0);
+})();

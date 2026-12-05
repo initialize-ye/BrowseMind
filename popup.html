@@ -7,394 +7,459 @@
   <link rel="stylesheet" href="shared.css">
   <style>
     body {
-      width: 420px;
+      width: min(420px, 100vw - 2px);
       min-height: 520px;
       max-height: 640px;
       overflow-y: auto;
-      font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans SC', sans-serif;
-      color: var(--text);
-      background: var(--bg);
-      font-size: 14px;
-      line-height: 1.5;
+      overflow-x: hidden;
     }
 
-    .container { padding: var(--space-5) 18px var(--space-4); }
+    .container { padding: var(--space-4) var(--space-4) 0; }
 
-    header { margin-bottom: var(--space-5); }
-    h1 {
-      font-size: 26px;
-      line-height: 1.15;
-      font-weight: 700;
-      letter-spacing: -0.03em;
-      color: var(--text);
+    /* ---------- Header ---------- */
+    .pop-header {
       display: flex;
       align-items: center;
-      gap: var(--space-2);
+      justify-content: space-between;
+      gap: var(--space-3);
+      margin-bottom: var(--space-4);
     }
-    .brand-mark {
-      width: 22px;
-      height: 22px;
-      flex-shrink: 0;
-    }
+    .pop-brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
+    .brand-mark { width: 26px; height: 26px; flex-shrink: 0; }
     .brand-mark svg { display: block; width: 100%; height: 100%; }
+    .pop-brand-copy { min-width: 0; }
+    h1 {
+      font-size: var(--fs-lg);
+      line-height: 1.2;
+      font-weight: 700;
+      letter-spacing: var(--tracking-tight);
+      color: var(--text);
+    }
     .subtitle {
-      margin-top: var(--space-1);
+      margin-top: 1px;
       color: var(--muted);
-      font-size: 12px;
+      font-size: var(--fs-2xs);
       letter-spacing: 0.01em;
     }
+    .conn-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 9px;
+      border-radius: var(--radius-pill);
+      border: 1px solid var(--line);
+      background: var(--surface);
+      font-size: var(--fs-2xs);
+      color: var(--muted);
+      flex-shrink: 0;
+    }
+    #connStatus {
+      display: inline-block;
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--muted);
+      flex-shrink: 0;
+    }
 
+    /* ---------- Current site bar ---------- */
+    .site-bar {
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--space-3);
+      padding: 8px 12px;
+      margin-bottom: var(--space-3);
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: var(--radius-sm);
+      font-size: var(--fs-xs);
+      box-shadow: var(--shadow);
+    }
+    .site-bar-name { display: flex; align-items: center; gap: 6px; font-weight: 600; min-width: 0; }
+    .site-bar-name span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .site-bar-time { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+    /* ---------- Loading / Empty ---------- */
     .loading, .empty-state {
-      padding: 48px 20px;
+      padding: var(--space-8) var(--space-5);
       text-align: center;
       color: var(--muted);
       border-radius: var(--radius-md);
-      background: var(--accent-glow);
-      border: 1px dashed var(--line);
+      background: var(--surface);
+      border: 1px solid var(--line);
+      box-shadow: var(--shadow);
+      margin-bottom: var(--space-4);
     }
-    /* Stat bar — asymmetric, not a grid */
+    .empty-state .empty-icon { margin-bottom: var(--space-3); color: var(--accent); opacity: 0.85; }
+    .empty-state .empty-title { font-size: var(--fs-base); font-weight: 600; color: var(--text); }
+    .empty-state .empty-hint { font-size: var(--fs-xs); margin-top: 6px; color: var(--muted); }
+
+    /* ---------- Stat bar ---------- */
     .stat-bar {
-      display: flex;
-      gap: 2px;
-      margin-bottom: 18px;
+      display: grid;
+      grid-template-columns: 1.3fr 1fr 1fr;
+      margin-bottom: var(--space-3);
+      border: 1px solid var(--line);
       border-radius: var(--radius-md);
+      background: var(--surface);
+      box-shadow: var(--shadow);
       overflow: hidden;
     }
     .stat-block {
-      flex: 1;
-      padding: 16px 14px;
-      background: var(--surface);
+      padding: 14px 16px;
       min-width: 0;
-      transition: box-shadow 0.2s var(--ease-out), transform 0.2s var(--ease-out);
+      border-left: 1px solid var(--line);
     }
-    .stat-block:hover { box-shadow: 0 2px 8px oklch(18% 0.012 58 / 0.08); transform: translateY(-1px); }
-    .stat-block:first-child {
-      flex: 1.35;
-      border-radius: var(--radius-md) 0 0 var(--radius-md);
-    }
-    .stat-block:last-child {
-      border-radius: 0 var(--radius-md) var(--radius-md) 0;
-    }
-    .stat-block:only-child { border-radius: var(--radius-md); }
+    .stat-block:first-child { border-left: 0; }
+    #todayOverview .stat-block:first-child { background: color-mix(in oklch, var(--accent) 5%, var(--surface)); }
     .stat-value {
-      font-size: 26px;
-      line-height: 1.05;
+      font-size: var(--fs-xl);
+      line-height: 1.1;
       font-weight: 700;
-      letter-spacing: -0.03em;
+      letter-spacing: var(--tracking-tighter);
       font-variant-numeric: tabular-nums;
       color: var(--text);
     }
-    .stat-block:first-child .stat-value {
-      font-size: 40px;
-      letter-spacing: -0.04em;
-      color: var(--accent);
-    }
+    #todayOverview .stat-block:first-child .stat-value { font-size: var(--fs-2xl); color: var(--accent); }
     .stat-label {
-      margin-top: var(--space-1);
+      margin-top: 5px;
       color: var(--muted);
-      font-size: 12px;
+      font-size: var(--fs-2xs);
       font-weight: 500;
-      letter-spacing: 0.02em;
+      letter-spacing: var(--tracking-wide);
     }
 
-    /* Chart card */
+    /* ---------- Productivity / summary ---------- */
+    .prod-bar {
+      display: none;
+      padding: 10px 12px;
+      margin-bottom: var(--space-3);
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: var(--radius-sm);
+      box-shadow: var(--shadow);
+    }
+    .prod-bar-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      margin-bottom: 7px;
+      font-size: var(--fs-xs);
+      color: var(--muted);
+    }
+    .prod-bar-head strong { font-size: var(--fs-sm); font-weight: 700; color: var(--text); font-variant-numeric: tabular-nums; }
+    .prod-track { height: 5px; border-radius: var(--radius-pill); background: var(--surface-2); overflow: hidden; }
+    #productivityFill { height: 100%; border-radius: inherit; width: 0%; background: var(--green); transition: width 0.5s var(--ease-out), background 0.3s var(--ease-out); }
+
+    .summary-strip {
+      display: none;
+      align-items: center;
+      gap: var(--space-3);
+      padding: 9px 12px;
+      margin-bottom: var(--space-3);
+      border-radius: var(--radius-sm);
+      background: var(--surface);
+      border: 1px solid var(--line);
+      font-size: var(--fs-xs);
+      color: var(--muted);
+      box-shadow: var(--shadow);
+    }
+    .summary-strip .ghost { margin-left: auto; }
+
+    /* ---------- Chart card ---------- */
     .chart-card {
       margin-bottom: var(--space-4);
-      padding: var(--space-4) 18px var(--space-4);
+      padding: var(--space-4);
       border-radius: var(--radius-md);
       background: var(--surface);
-      border-top: 2.5px solid var(--accent);
+      border: 1px solid var(--line);
       box-shadow: var(--shadow);
-      transition: box-shadow 0.2s var(--ease-out);
     }
-    .chart-card:hover { box-shadow: 0 2px 8px oklch(18% 0.012 58 / 0.1); }
     .chart-card-header {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      margin-bottom: var(--space-4);
-      font-size: 12px;
-      font-weight: 600;
+      gap: var(--space-2);
+      margin-bottom: var(--space-3);
+      font-size: var(--fs-xs);
+      font-weight: 700;
       color: var(--text);
+      letter-spacing: var(--tracking-tight);
     }
-    .chart-tabs {
-      display: flex;
-      gap: 2px;
-      padding: 4px;
-      border-radius: var(--radius-sm);
-      background: var(--surface-2);
-    }
-    .chart-tab {
-      appearance: none;
-      border: none;
-      margin: 0;
-      cursor: pointer;
-      padding: 10px 14px;
-      min-height: 44px;
-      border-radius: var(--radius-sm);
-      font-family: inherit;
-      font-size: 11px;
-      font-weight: 600;
-      color: var(--muted);
-      background: transparent;
-      transition: background 0.2s var(--ease-out), color 0.2s var(--ease-out);
-    }
-    .chart-tab:hover { color: var(--text); background: oklch(0% 0 0 / 0.04); }
-    .chart-tab:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--accent-glow); }
-    .chart-tab.active {
-      color: var(--accent);
-      background: var(--surface);
-      box-shadow: var(--shadow);
-    }
-    .chart-container {
-      position: relative;
-      height: 190px;
-    }
-    .chart-container canvas { max-height: 210px; }
+    .chart-container { position: relative; height: 186px; }
+    .chart-container canvas { max-height: 200px; }
 
-    /* Section dividers — not cards */
-    .section {
-      margin-bottom: 16px;
-    }
+    /* ---------- Sections ---------- */
+    .section { margin-bottom: var(--space-5); }
     .section-header {
       display: flex;
       align-items: baseline;
       justify-content: space-between;
-      margin-bottom: 10px;
+      gap: var(--space-2);
+      margin-bottom: var(--space-2);
       padding: 0 2px;
     }
-    .section-sub {
-      color: var(--muted);
-      font-size: 11px;
-    }
+    .section .section-title { font-size: var(--fs-xs); }
+    .section-sub { color: var(--muted); font-size: var(--fs-2xs); }
 
     .category-item {
       display: flex;
       align-items: center;
       gap: 10px;
-      padding: 8px 10px;
+      padding: 9px 10px;
       border-radius: var(--radius-sm);
-      margin-bottom: 4px;
-      background: var(--surface);
-      transition: background 0.15s var(--ease-out), box-shadow 0.2s var(--ease-out), transform 0.2s var(--ease-out);
+      margin-bottom: 2px;
+      background: transparent;
+      transition: background var(--dur-fast) var(--ease-out);
     }
-    .category-item:hover { background: var(--surface-2); box-shadow: 0 1px 4px oklch(18% 0.012 58 / 0.06); transform: translateY(-1px); }
-    .category-dot {
-      width: 10px;
-      height: 10px;
-      border-radius: 3px;
-      flex-shrink: 0;
-    }
-    .category-name { flex: 1; font-size: 13px; font-weight: 500; color: var(--text); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .category-meta { color: var(--muted); font-size: 11.5px; white-space: nowrap; }
-    .category-bar { height: 5px; margin-top: 6px; border-radius: 999px; background: var(--surface-2); overflow: hidden; }
+    .category-item:hover { background: var(--surface-2); }
+    .category-dot { width: 9px; height: 9px; border-radius: 3px; flex-shrink: 0; }
+    .category-name { flex: 1; font-size: var(--fs-sm); font-weight: 500; color: var(--text); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .category-meta { color: var(--muted); font-size: var(--fs-xs); white-space: nowrap; font-variant-numeric: tabular-nums; }
+    .category-bar { height: 4px; margin-top: 6px; border-radius: var(--radius-pill); background: var(--surface-2); overflow: hidden; }
     .category-bar-fill { height: 100%; border-radius: inherit; background: var(--accent); transition: width 0.4s var(--ease-out); will-change: width; }
 
     .category-item-compact {
       display: flex;
       align-items: center;
-      gap: 8px;
-      padding: 8px 0;
+      gap: var(--space-2);
+      padding: 9px 2px;
       border-bottom: 1px solid var(--line);
-      font-size: 12.5px;
-      transition: background 0.15s var(--ease-out);
+      font-size: var(--fs-sm);
+      transition: background var(--dur-fast) var(--ease-out);
     }
-    .category-item-compact:hover { background: var(--surface-2); border-radius: var(--radius-sm); }
     .category-item-compact:last-child { border-bottom: 0; }
     .category-item-compact .category-name { flex: 1; }
-    .category-item-compact .category-value { color: var(--accent); font-weight: 600; font-variant-numeric: tabular-nums; }
+    .category-item-compact .category-value { color: var(--accent-ink); font-weight: 600; font-variant-numeric: tabular-nums; }
 
-    .record-list { max-height: 180px; overflow-y: auto; }
+    /* Stat pair (weekly) */
+    .stat-pair { grid-template-columns: 1fr 1fr; }
+    .stat-pair .stat-value { font-size: var(--fs-lg); }
+
+    /* ---------- Records ---------- */
+    .record-search { margin-bottom: var(--space-2); }
+    .record-search input { padding: 7px 10px; font-size: var(--fs-xs); }
+    .record-list { max-height: 196px; overflow-y: auto; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface); padding: 2px; }
     .record-item {
-      padding: 10px;
-      border-radius: var(--radius-sm);
-      margin-bottom: 2px;
-      background: var(--surface);
-      font-size: 12.5px;
-      transition: background 0.15s var(--ease-out), transform 0.2s var(--ease-out);
+      padding: 8px 10px;
+      border-radius: var(--radius-xs);
+      font-size: var(--fs-sm);
+      transition: background var(--dur-fast) var(--ease-out);
     }
-    .record-item:hover { background: var(--surface-2); transform: translateY(-1px); }
-    .record-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
-    .record-meta { margin-top: 3px; color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+    .record-item:hover { background: var(--surface-2); }
+    .record-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; font-size: var(--fs-xs); }
+    .record-meta { margin-top: 2px; color: var(--muted); font-size: var(--fs-2xs); font-variant-numeric: tabular-nums; }
 
+    /* ---------- Blackhole ---------- */
     .blackhole-item {
-      padding: 12px 14px;
+      padding: 11px 13px;
       margin-bottom: 6px;
-      border-radius: var(--radius-md);
+      border-radius: var(--radius-sm);
       background: var(--red-soft);
-      font-size: 12.5px;
+      font-size: var(--fs-sm);
       border-left: 3px solid var(--red);
-      transition: box-shadow 0.2s var(--ease-out), transform 0.2s var(--ease-out);
+      transition: box-shadow var(--dur) var(--ease-out);
     }
-    .blackhole-item:hover { box-shadow: 0 2px 8px oklch(52% 0.16 25 / 0.12); transform: translateY(-1px); }
+    .blackhole-item:hover { box-shadow: 0 2px 8px var(--red-glow); }
     .blackhole-header { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-    .blackhole-domain { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 200px; }
-    .blackhole-duration { color: var(--red); font-weight: 700; font-variant-numeric: tabular-nums; }
-    .blackhole-meta { margin-top: 5px; color: var(--muted); font-size: 11px; }
+    .blackhole-domain { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+    .blackhole-duration { color: var(--red-ink); font-weight: 700; font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .blackhole-meta { margin-top: 4px; color: var(--muted); font-size: var(--fs-2xs); }
 
+    /* ---------- Goals ---------- */
     .goal-item {
-      padding: 12px 14px;
+      padding: 12px 13px;
       margin-bottom: 6px;
-      border-radius: var(--radius-md);
+      border-radius: var(--radius-sm);
       background: var(--surface);
-      font-size: 12.5px;
+      border: 1px solid var(--line);
+      font-size: var(--fs-sm);
       box-shadow: var(--shadow);
-      transition: box-shadow 0.2s var(--ease-out), transform 0.2s var(--ease-out);
+      transition: box-shadow var(--dur) var(--ease-out), border-color var(--dur) var(--ease-out);
     }
-    .goal-item:hover { box-shadow: 0 2px 8px oklch(18% 0.012 58 / 0.08); transform: translateY(-1px); }
+    .goal-item:hover { box-shadow: var(--shadow-hover); border-color: var(--line-strong); }
+    .goal-item.achieved { border-left: 3px solid var(--green); }
     .goal-header { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-    .goal-type { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .goal-meta { margin-top: 6px; display: flex; align-items: center; gap: 10px; font-size: 11px; color: var(--muted); }
-    .goal-progress-bar { height: 4px; margin-top: 8px; border-radius: 999px; background: var(--surface-2); overflow: hidden; }
-    .goal-progress-fill { height: 100%; border-radius: inherit; background: var(--green); transition: width 0.6s cubic-bezier(0.25, 1, 0.5, 1); will-change: width; }
+    .goal-type { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+    .goal-meta { margin-top: 6px; display: flex; align-items: center; gap: 10px; font-size: var(--fs-2xs); color: var(--muted); font-variant-numeric: tabular-nums; }
+    .goal-progress-bar { height: 4px; margin-top: 8px; border-radius: var(--radius-pill); background: var(--surface-2); overflow: hidden; }
+    .goal-progress-fill { height: 100%; border-radius: inherit; background: var(--green); transition: width 0.6s var(--ease-bounce); will-change: width; }
     .goal-progress-fill.warning { background: var(--yellow); }
-    .goal-item.achieved { animation: goalCelebrate 0.5s cubic-bezier(0.25, 1, 0.5, 1); border-left: 3px solid var(--green); }
-    .goal-delete { cursor: pointer; color: var(--muted); font-size: 16px; line-height: 1; padding: 2px; background: transparent; border: 0; min-width: 44px; min-height: 44px; display: inline-flex; align-items: center; justify-content: center; border-radius: var(--radius-sm); transition: color 0.15s var(--ease-out), background 0.15s var(--ease-out); }
-    .goal-delete:hover { color: var(--red); background: var(--red-soft); }
-    .goal-delete:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--accent-glow); }
-
-    .attention-stats { display: flex; gap: 10px; margin-top: 8px; }
-    .attention-stat-item {
-      flex: 1;
-      padding: 12px;
-      border-radius: var(--radius-md);
-      background: var(--accent-soft);
-      transition: box-shadow 0.2s var(--ease-out), transform 0.2s var(--ease-out);
+    .goal-delete {
+      cursor: pointer;
+      color: var(--muted);
+      padding: 0;
+      width: 28px;
+      height: 28px;
+      min-height: 28px;
+      min-width: 28px;
+      background: transparent;
+      border: 0;
+      border-radius: var(--radius-xs);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 15px;
+      line-height: 1;
+      box-shadow: none;
+      transition: color var(--dur-fast) var(--ease-out), background var(--dur-fast) var(--ease-out);
     }
-    .attention-stat-item:hover { box-shadow: 0 2px 8px oklch(52% 0.14 275 / 0.12); transform: translateY(-1px); }
-    .attention-stat-value { color: var(--accent); font-size: 22px; line-height: 1.1; font-weight: 700; font-variant-numeric: tabular-nums; }
-    .attention-stat-label { color: var(--muted); font-size: 11px; margin-top: 3px; }
+    .goal-delete:hover { color: var(--red-ink); background: var(--red-soft); box-shadow: none; transform: none; }
+    .goal-delete:focus-visible { outline: none; box-shadow: var(--ring); }
 
-    /* Action bar */
+    /* ---------- Attention ---------- */
+    .attention-stats { display: grid; grid-template-columns: 1fr 1fr; gap: var(--space-2); margin-top: var(--space-2); }
+    .attention-stat-item {
+      padding: 12px;
+      border-radius: var(--radius-sm);
+      background: var(--surface);
+      border: 1px solid var(--line);
+      box-shadow: var(--shadow);
+    }
+    .attention-stat-value { color: var(--accent); font-size: var(--fs-xl); line-height: 1.1; font-weight: 700; font-variant-numeric: tabular-nums; letter-spacing: var(--tracking-tight); }
+    .attention-stat-label { color: var(--muted); font-size: var(--fs-2xs); margin-top: 3px; }
+
+    /* ---------- Focus status ---------- */
+    #focusStatusBar {
+      display: none;
+      align-items: center;
+      gap: var(--space-2);
+      margin-bottom: var(--space-3);
+      padding: 9px 12px;
+      background: var(--accent-soft);
+      border: 1px solid color-mix(in oklch, var(--accent) 22%, transparent);
+      border-radius: var(--radius-sm);
+      font-size: var(--fs-xs);
+      color: var(--accent-ink);
+    }
+
+    /* ---------- Action bar ---------- */
     .actions {
       position: sticky;
       bottom: 0;
-      display: flex;
-      flex-wrap: wrap;
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
       gap: 6px;
-      padding: 14px 0 4px;
-      background: linear-gradient(transparent, var(--bg) 28%);
+      padding: var(--space-3) 0 var(--space-4);
+      margin-top: var(--space-2);
+      background: linear-gradient(to bottom, transparent, var(--bg) 22%);
       z-index: 20;
     }
     .action-btn {
-      flex: 1;
       min-width: 0;
-      min-height: 42px;
-      padding: 10px;
+      min-height: 38px;
+      padding: 8px 10px;
       border-radius: var(--radius-sm);
       cursor: pointer;
       font-family: inherit;
-      font-size: 13px;
+      font-size: var(--fs-xs);
       font-weight: 600;
       white-space: nowrap;
       background: var(--surface);
-      color: var(--text);
+      color: var(--text-2);
       border: 1px solid var(--line);
-      transition: background 0.18s var(--ease-out), color 0.18s var(--ease-out), box-shadow 0.18s var(--ease-out), transform 0.1s var(--ease-out), border-color 0.18s var(--ease-out);
+      box-shadow: var(--shadow);
+      transition: background var(--dur) var(--ease-out), color var(--dur) var(--ease-out),
+                  box-shadow var(--dur) var(--ease-out), transform var(--dur-fast) var(--ease-out), border-color var(--dur) var(--ease-out);
     }
-    .action-btn:hover { background: var(--surface-2); border-color: var(--surface-3); transform: translateY(-1px); box-shadow: 0 2px 6px oklch(18% 0.012 58 / 0.06); }
-    .action-btn:active { transform: scale(0.97); box-shadow: none; }
-    .action-btn:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--accent-glow); }
+    .action-btn:hover { background: var(--surface-2); border-color: var(--line-strong); color: var(--text); box-shadow: var(--shadow-hover); transform: translateY(-1px); }
+    .action-btn:active { transform: translateY(0); box-shadow: none; }
+    .action-btn:focus-visible { outline: none; box-shadow: var(--ring); }
     .action-btn.primary {
       background: var(--accent);
-      color: oklch(100% 0 0);
+      color: var(--on-accent);
       border-color: var(--accent);
-      box-shadow: 0 2px 8px oklch(52% 0.14 275 / 0.25);
     }
-    .action-btn.primary:hover { background: color-mix(in oklch, var(--accent) 85%, black); box-shadow: 0 4px 12px oklch(52% 0.14 275 / 0.35); }
-    .action-btn.secondary {
-      background: var(--accent-soft);
-      color: var(--accent);
-      border-color: transparent;
-    }
-    .action-btn.secondary:hover { background: color-mix(in oklch, var(--accent) 20%, var(--surface)); }
-    .action-btn.danger {
-      color: var(--red);
-      background: var(--red-soft);
-      border-color: transparent;
-    }
+    .action-btn.primary:hover { background: var(--accent-hover); color: var(--on-accent); box-shadow: 0 3px 10px var(--accent-glow-md); }
+    .action-btn.secondary { background: var(--accent-soft); color: var(--accent-ink); border-color: transparent; }
+    .action-btn.secondary:hover { background: color-mix(in oklch, var(--accent) 18%, var(--surface)); color: var(--accent-ink); }
+    .action-btn.danger { color: var(--red-ink); background: var(--red-soft); border-color: transparent; }
     .action-btn.danger:hover { background: color-mix(in oklch, var(--red) 20%, var(--surface)); }
     .action-btn:disabled { opacity: 0.45; cursor: not-allowed; transform: none; box-shadow: none; }
+    .action-btn .ui-icon { width: 15px; height: 15px; }
 
-    .modal {
-      position: fixed;
-      inset: 0;
-      z-index: 1000;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      padding: 18px;
-      background: oklch(0% 0 0 / 0.4);
-      backdrop-filter: blur(4px);
-      animation: modalFadeIn 0.2s var(--ease-out);
-    }
-    @keyframes modalFadeIn { from { opacity: 0; } to { opacity: 1; } }
-    .modal-content {
-      width: min(100%, 360px);
-      max-height: 80vh;
-      overflow-y: auto;
-      position: relative;
-      padding: 24px;
-      border-radius: var(--radius-md);
-      color: var(--text);
-      background: var(--surface);
-      box-shadow: 0 16px 48px oklch(0% 0 0 / 0.2);
-      animation: modalSlideUp 0.25s var(--ease-out);
-    }
-    @keyframes modalSlideUp { from { opacity: 0; transform: translateY(12px); } to { opacity: 1; transform: translateY(0); } }
-    .modal-close {
-      position: absolute;
-      top: 12px; right: 16px;
-      cursor: pointer;
-      color: var(--muted);
-      font-size: 22px;
-      line-height: 1;
-      background: transparent;
-      border: 0;
-      padding: 4px;
-      min-width: 44px;
-      min-height: 44px;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      border-radius: var(--radius-sm);
-      transition: color 0.15s var(--ease-out), background 0.15s var(--ease-out);
-    }
-    .modal-close:hover { color: var(--text); background: var(--surface-2); }
-    .modal-close:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--accent-glow); }
-    .modal h2 {
-      font-size: 20px;
+    /* ---------- AI ---------- */
+    .ai-section { margin-bottom: var(--space-4); }
+    .ai-section h3 {
+      margin-bottom: var(--space-2);
+      color: var(--accent-ink);
+      font-size: var(--fs-xs);
       font-weight: 700;
-      letter-spacing: -0.02em;
-      margin-bottom: 18px;
+      padding-left: 9px;
+      border-left: 2px solid var(--accent);
     }
-    .ai-section { margin-bottom: 16px; }
-    .ai-section h3 { margin-bottom: 8px; color: var(--accent); font-size: 13px; font-weight: 600; padding-left: 10px; border-left: 3px solid var(--accent); }
-    .ai-section p, .ai-section li { line-height: 1.6; font-size: 13px; }
+    .ai-section p, .ai-section li { line-height: var(--lh-relaxed); font-size: var(--fs-sm); }
     .ai-section ul { list-style: none; padding: 0; }
     .ai-section li { padding: 8px 0; border-bottom: 1px solid var(--line); }
     .ai-section li:last-child { border-bottom: 0; }
-    .ai-loading { text-align: center; padding: 38px; }
+    .ai-loading { text-align: center; padding: var(--space-7) var(--space-4); color: var(--muted); font-size: var(--fs-xs); }
+    .ai-error-msg { color: var(--red-ink); text-align: center; font-size: var(--fs-sm); line-height: var(--lh-relaxed); }
+    .ai-fallback {
+      margin-top: var(--space-3);
+      padding: var(--space-3);
+      background: var(--surface-2);
+      border-radius: var(--radius-sm);
+      font-size: var(--fs-xs);
+      line-height: var(--lh-normal);
+      text-align: center;
+      color: var(--text-2);
+    }
+    .ai-fallback-title {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      color: var(--muted);
+      font-weight: 600;
+      margin-bottom: 6px;
+    }
 
+    /* Nested empty state inside the record list */
+    .record-list .empty-state {
+      border: 0;
+      box-shadow: none;
+      background: transparent;
+      margin: 0;
+      padding: var(--space-5) var(--space-3) !important;
+      font-size: var(--fs-xs) !important;
+    }
+    .goal-header > div { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
 
-
+    /* ---------- Modals (popup overrides) ---------- */
+    .modal-content { width: min(100%, 340px); padding: var(--space-5); }
+    .field { margin-bottom: var(--space-4); }
+    .focus-pick-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: var(--space-2); margin-bottom: var(--space-3); }
+    .focus-custom-row { display: flex; gap: var(--space-2); align-items: center; }
+    .focus-custom-row input { flex: 1; }
   </style>
 </head>
 <body>
   <div class="container">
-    <header>
-      <h1><span class="brand-mark"><svg viewBox="0 0 22 22" fill="none"><rect x="1" y="1" width="20" height="20" rx="4" fill="var(--accent)"/><g transform="translate(3.5,3) scale(0.62)" stroke="oklch(100% 0 0)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"><path d="M12 2a7 7 0 00-4.6 1.7A5.5 5.5 0 003 9a5.5 5.5 0 002.2 4.5A4.5 4.5 0 009.5 18h1a.5.5 0 00.5-.5V16a2 2 0 012-2h0a2 2 0 012 2v1.5a.5.5 0 00.5.5h1a4.5 4.5 0 004.3-4.5A5.5 5.5 0 0021 9a5.5 5.5 0 00-4.4-5.3A7 7 0 0012 2z"/><path d="M9 13v-1a3 3 0 016 0v1"/></g></svg></span>BrowseMind</h1>
-      <p class="subtitle">浏览行为分析 <span id="connStatus" role="status" aria-label="连接状态：检查中" style="display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--muted);vertical-align:middle;margin-left:4px;" title="检查连接中..."></span></p>
+    <header class="pop-header">
+      <div class="pop-brand">
+        <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 26 26" fill="none"><rect x="1" y="1" width="24" height="24" rx="6" fill="var(--accent)"/><g transform="translate(4.5,4) scale(0.72)" stroke="oklch(100% 0 0)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"><path d="M12 2a7 7 0 00-4.6 1.7A5.5 5.5 0 003 9a5.5 5.5 0 002.2 4.5A4.5 4.5 0 009.5 18h1a.5.5 0 00.5-.5V16a2 2 0 012-2h0a2 2 0 012 2v1.5a.5.5 0 00.5.5h1a4.5 4.5 0 004.3-4.5A5.5 5.5 0 0021 9a5.5 5.5 0 00-4.4-5.3A7 7 0 0012 2z"/><path d="M9 13v-1a3 3 0 016 0v1"/></g></svg></span>
+        <div class="pop-brand-copy">
+          <h1>BrowseMind</h1>
+          <p class="subtitle">浏览行为分析</p>
+        </div>
+      </div>
+      <span class="conn-pill" title="后端连接状态">
+        <span id="connStatus" role="status" aria-label="连接状态：检查中" title="检查连接中..."></span>
+        <span>云端</span>
+      </span>
     </header>
 
-    <div id="currentSiteBar" style="display:none;padding:8px 12px;margin-bottom:8px;background:var(--surface);border:1px solid var(--line);border-radius:var(--radius-sm);font-size:12px;justify-content:space-between;align-items:center;box-shadow:var(--shadow);">
-      <span id="currentSiteName" style="font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:60%;"></span>
-      <span id="currentSiteTime" style="color:var(--muted);font-variant-numeric:tabular-nums;"></span>
+    <div id="currentSiteBar" class="site-bar">
+      <span class="site-bar-name">
+        <svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a14.5 14.5 0 000 18M12 3a14.5 14.5 0 010 18"/></svg>
+        <span id="currentSiteName"></span>
+      </span>
+      <span id="currentSiteTime" class="site-bar-time"></span>
     </div>
 
-    <div id="loading" class="loading">
+    <div id="loading" class="loading" role="status" aria-label="正在加载">
       <div class="spinner"></div>
-      <p id="loadingMsg" style="font-size:13px;">正在唤醒分析引擎...</p>
+      <p id="loadingMsg" style="font-size: var(--fs-xs);">正在唤醒分析引擎...</p>
     </div>
 
     <div id="content" style="display: none;">
@@ -412,17 +477,18 @@
           <div class="stat-label">习惯评分</div>
         </div>
       </div>
-      <div id="productivityBar" style="display:none;margin-bottom:var(--space-4);padding:8px 12px;background:var(--surface);border:1px solid var(--line);border-radius:var(--radius-sm);box-shadow:var(--shadow);">
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px;font-size:12px;">
-          <span style="color:var(--muted);">生产力指数</span>
-          <span id="productivityScore" style="font-weight:700;font-variant-numeric:tabular-nums;">--</span>
+
+      <div id="productivityBar" class="prod-bar">
+        <div class="prod-bar-head">
+          <span>生产力指数</span>
+          <strong id="productivityScore">--</strong>
         </div>
-        <div style="height:5px;border-radius:3px;background:var(--surface-2);overflow:hidden;">
-          <div id="productivityFill" style="height:100%;border-radius:3px;transition:width 0.5s ease-out,width 0.3s;background:var(--green);width:0%;"></div>
+        <div class="prod-track">
+          <div id="productivityFill"></div>
         </div>
       </div>
 
-      <div id="summaryCard" style="display:none;padding:10px 12px;margin-bottom:var(--space-4);border-radius:var(--radius-sm);background:var(--surface);border:1px solid var(--line);font-size:12px;color:var(--muted);align-items:center;gap:var(--space-3);box-shadow:var(--shadow);"></div>
+      <div id="summaryCard" class="summary-strip"></div>
 
       <div class="chart-card">
         <div class="chart-card-header">
@@ -457,7 +523,7 @@
         <div class="section-header">
           <span class="section-title"><span id="weeklyStatsLabel">7 天</span>统计</span>
         </div>
-        <div class="stat-bar">
+        <div class="stat-bar stat-pair">
           <div class="stat-block">
             <div class="stat-value" id="totalVisits">0</div>
             <div class="stat-label">总访问</div>
@@ -473,7 +539,9 @@
         <div class="section-header">
           <span class="section-title">最近访问</span>
         </div>
-        <input type="search" id="recordSearchInput" placeholder="搜索域名或标题..." aria-label="搜索访问记录" style="width:100%;padding:6px 10px;margin-bottom:8px;border:1px solid var(--line);border-radius:var(--radius-sm);background:var(--surface);color:var(--text);font-size:12px;outline:none;">
+        <div class="record-search">
+          <input type="search" id="recordSearchInput" placeholder="搜索域名或标题..." aria-label="搜索访问记录">
+        </div>
         <div class="record-list" id="recentRecords" aria-live="polite"></div>
       </div>
 
@@ -484,7 +552,9 @@
         <div id="goalsContainer" aria-live="polite">
           <p class="empty-line">设定一个今日目标，开始追踪进度</p>
         </div>
-        <button id="addGoalBtn" class="action-btn secondary" style="width:100%;margin-top:6px;">添加目标</button>
+        <button id="addGoalBtn" class="action-btn secondary block" style="margin-top: var(--space-2);">
+          <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>添加目标
+        </button>
       </div>
 
       <div class="section">
@@ -500,7 +570,7 @@
         <div class="section-header">
           <span class="section-title">专注曲线</span>
         </div>
-        <div class="chart-container" style="height: 140px; margin-bottom: 8px;">
+        <div class="chart-container" style="height: 136px; margin-bottom: var(--space-2);">
           <canvas id="attentionChart" role="img" aria-label="专注曲线图表"></canvas>
         </div>
         <div id="attentionStats" aria-live="polite">
@@ -508,16 +578,30 @@
         </div>
       </div>
 
-      <div id="focusStatusBar" style="display:none;margin-bottom:10px;padding:8px 12px;background:var(--accent-soft);border:1px solid color-mix(in oklch, var(--accent) 20%, transparent);border-radius:var(--radius-sm);font-size:12px;align-items:center;">
+      <div id="focusStatusBar">
+        <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="13" r="8"/><path d="M12 9v4l2.5 1.5M9.5 2.5h5"/></svg>
         <span id="focusStatusText"></span>
       </div>
+
       <div class="actions">
-        <button class="action-btn" id="refreshBtn">刷新</button>
-        <button class="action-btn" id="dashboardBtn">仪表盘</button>
-        <button class="action-btn primary" id="syncBtn">同步</button>
-        <button class="action-btn secondary" id="aiAnalysisBtn">AI 分析</button>
-        <button class="action-btn" id="focusBtn">专注</button>
-        <button class="action-btn" id="cleanOldBtn" title="按保留天数清理旧数据">清理</button>
+        <button class="action-btn" id="refreshBtn" title="重新读取本地数据">
+          <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 11-2.6-5.9"/><path d="M20 4v4.5h-4.5"/></svg>刷新
+        </button>
+        <button class="action-btn" id="dashboardBtn" title="打开完整仪表盘">
+          <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7.5" height="7.5" rx="1.5"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="1.5"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="1.5"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1.5"/></svg>仪表盘
+        </button>
+        <button class="action-btn primary" id="syncBtn" title="上传数据到云端">
+          <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 17.5A4.5 4.5 0 016.2 8.6a5.5 5.5 0 0110.6-1.2A4.2 4.2 0 0117.5 17.5"/><path d="M12 20v-7M9 15.5l3-3 3 3"/></svg>同步
+        </button>
+        <button class="action-btn secondary" id="aiAnalysisBtn" title="生成 AI 分析">
+          <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l1.7 4.6L18.5 9l-4.8 1.4L12 15l-1.7-4.6L5.5 9l4.8-1.4L12 3z"/><path d="M18.5 15.5l.7 1.8 1.8.7-1.8.7-.7 1.8-.7-1.8-1.8-.7 1.8-.7.7-1.8z"/></svg>AI 分析
+        </button>
+        <button class="action-btn" id="focusBtn" title="开始一段专注计时">
+          <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="13" r="8"/><path d="M12 9v4l2.5 1.5M9.5 2.5h5"/></svg>专注
+        </button>
+        <button class="action-btn" id="cleanOldBtn" title="按保留天数清理旧数据">
+          <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9.5 7V4.5h5V7M6.5 7l.8 12a1.5 1.5 0 001.5 1.4h6.4a1.5 1.5 0 001.5-1.4l.8-12"/></svg>清理
+        </button>
       </div>
     </div>
 
@@ -533,7 +617,7 @@
       <div class="modal-content">
         <button class="modal-close" id="closeGoalModal" aria-label="关闭">&times;</button>
         <h2>设置目标</h2>
-        <div style="margin-bottom: 16px;">
+        <div class="field">
           <label for="goalTypeSelect">目标类型</label>
           <select id="goalTypeSelect">
             <option value="daily_learning">每日学习时长</option>
@@ -542,11 +626,11 @@
             <option value="daily_social">每日社交时长限制</option>
           </select>
         </div>
-        <div style="margin-bottom: 16px;">
+        <div class="field">
           <label for="goalDurationInput">目标时长（分钟）</label>
           <input type="number" id="goalDurationInput" min="1" max="1440" value="60">
         </div>
-        <button id="saveGoalBtn" class="action-btn primary" style="width:100%;">添加目标</button>
+        <button id="saveGoalBtn" class="action-btn primary block">添加目标</button>
       </div>
     </div>
 
@@ -554,19 +638,20 @@
       <div class="modal-content">
         <button class="modal-close" id="closeFocusModal" aria-label="关闭">&times;</button>
         <h2>选择专注时长</h2>
-        <div id="focusDurationButtons" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;"></div>
-        <div style="display:flex;gap:8px;align-items:center;">
-          <input type="number" id="focusCustomInput" min="1" max="240" placeholder="自定义" aria-label="自定义专注时长（分钟）" style="flex:1;">
-          <button id="focusCustomBtn" class="action-btn" style="flex-shrink:0;">开始</button>
+        <div id="focusDurationButtons" class="focus-pick-grid"></div>
+        <div class="focus-custom-row">
+          <input type="number" id="focusCustomInput" min="1" max="240" placeholder="自定义分钟" aria-label="自定义专注时长（分钟）">
+          <button id="focusCustomBtn" class="action-btn">开始</button>
         </div>
       </div>
     </div>
 
     <div id="emptyState" class="empty-state" style="display: none;">
-      <div style="margin-bottom: 10px;"><svg viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" style="width:36px;height:36px;"><path d="M12 2a7 7 0 00-4.6 1.7A5.5 5.5 0 003 9a5.5 5.5 0 002.2 4.5A4.5 4.5 0 009.5 18h1a.5.5 0 00.5-.5V16a2 2 0 012-2h0a2 2 0 012 2v1.5a.5.5 0 00.5.5h1a4.5 4.5 0 004.3-4.5A5.5 5.5 0 0021 9a5.5 5.5 0 00-4.4-5.3A7 7 0 0012 2z"/><path d="M9 13v-1a3 3 0 016 0v1"/></svg></div>
-      <p style="font-size:14px;font-weight:600;">数据正在路上</p>
-      <p style="font-size: 12px; margin-top: 6px; color: var(--muted);">正常浏览几个页面，这里就会自动亮起来</p>
+      <div class="empty-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" style="width:38px;height:38px;"><path d="M12 2a7 7 0 00-4.6 1.7A5.5 5.5 0 003 9a5.5 5.5 0 002.2 4.5A4.5 4.5 0 009.5 18h1a.5.5 0 00.5-.5V16a2 2 0 012-2h0a2 2 0 012 2v1.5a.5.5 0 00.5.5h1a4.5 4.5 0 004.3-4.5A5.5 5.5 0 0021 9a5.5 5.5 0 00-4.4-5.3A7 7 0 0012 2z"/><path d="M9 13v-1a3 3 0 016 0v1"/></svg></div>
+      <p class="empty-title">数据正在路上</p>
+      <p class="empty-hint">正常浏览几个页面，这里就会自动亮起来</p>
     </div>
+
   </div>
 
   <link rel="preload" href="chart.min.js" as="script">

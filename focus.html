@@ -11,40 +11,53 @@
     align-items: center;
     justify-content: center;
     min-height: 100vh;
-    margin: 0;
-    background: var(--bg);
-    font-family: system-ui, -apple-system, sans-serif;
-    color: var(--text);
+    padding: var(--space-6);
     user-select: none;
+    background:
+      radial-gradient(1000px 600px at 50% -10%, var(--accent-glow-soft), transparent 70%),
+      var(--bg);
   }
 
   .focus-card {
-    max-width: 420px;
-    width: 90%;
+    max-width: 460px;
+    width: 100%;
     text-align: center;
+    padding: var(--space-7) var(--space-6) var(--space-6);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-lg);
+    background: var(--surface);
+    box-shadow: var(--shadow-pop);
+    animation: fadeSlideUp 0.4s var(--ease-out) both;
   }
 
   .focus-label {
-    font-size: 13px;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 12px;
+    border-radius: var(--radius-pill);
+    background: var(--accent-soft);
+    color: var(--accent-ink);
+    font-size: var(--fs-xs);
     font-weight: 600;
-    color: var(--muted);
-    letter-spacing: 0.04em;
-    margin-bottom: var(--space-3);
+    letter-spacing: var(--tracking-wide);
+    margin-bottom: var(--space-5);
   }
+  .focus-label svg { width: 14px; height: 14px; stroke: currentColor; fill: none; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
 
   .focus-timer {
-    font-size: clamp(4rem, 12vw, 7rem);
+    font-size: clamp(4rem, 14vw, 6.5rem);
     font-weight: 800;
     font-variant-numeric: tabular-nums;
-    color: var(--accent);
+    color: var(--text);
     line-height: 1;
-    margin-bottom: var(--space-4);
-    letter-spacing: -0.03em;
+    margin-bottom: var(--space-5);
+    letter-spacing: -0.04em;
   }
 
   .focus-progress-track {
     height: 6px;
-    border-radius: 999px;
+    border-radius: var(--radius-pill);
     background: var(--surface-2);
     margin-bottom: var(--space-6);
     overflow: hidden;
@@ -59,27 +72,31 @@
   }
 
   .focus-stats {
-    display: flex;
-    justify-content: center;
-    gap: var(--space-6);
-    margin-bottom: var(--space-7);
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: var(--space-2);
+    margin-bottom: var(--space-6);
   }
 
   .focus-stat {
     text-align: center;
+    padding: var(--space-3) var(--space-2);
+    border-radius: var(--radius-sm);
+    background: var(--surface-2);
   }
 
   .focus-stat-value {
-    font-size: 1.5rem;
+    font-size: var(--fs-lg);
     font-weight: 700;
     color: var(--text);
     font-variant-numeric: tabular-nums;
+    letter-spacing: var(--tracking-tight);
   }
 
   .focus-stat-label {
-    font-size: 11px;
+    font-size: var(--fs-2xs);
     color: var(--muted);
-    margin-top: 2px;
+    margin-top: 3px;
   }
 
   .focus-actions {
@@ -92,70 +109,87 @@
   .focus-stop-btn {
     min-width: 200px;
     background: var(--red-soft);
-    color: var(--red);
-    font-size: 14px;
-    padding: 12px 32px;
+    color: var(--red-ink);
+    border-color: transparent;
+    font-size: var(--fs-sm);
+    padding: 11px 32px;
+    min-height: 44px;
   }
 
   .focus-stop-btn:hover {
     background: color-mix(in oklch, var(--red) 20%, var(--surface));
+    color: var(--red-ink);
+    box-shadow: var(--shadow);
   }
 
-  .focus-stop-btn:active {
-    transform: translateY(0);
-    box-shadow: none;
-  }
+  .focus-stop-btn:active { transform: translateY(0); box-shadow: none; }
 
   .focus-stop-btn.confirming {
     background: color-mix(in oklch, var(--red) 30%, var(--surface));
+    border-color: var(--red);
   }
 
   .focus-hint {
-    font-size: 11px;
+    font-size: var(--fs-2xs);
     color: var(--muted);
   }
 
   /* Completed state */
-  .focus-completed .focus-timer {
-    color: var(--green);
-  }
-
-  .focus-completed .focus-progress-fill {
-    background: var(--green);
-  }
+  .focus-completed .focus-timer { color: var(--green); }
+  .focus-completed .focus-progress-fill { background: var(--green); }
 
   .focus-completed-icon {
-    font-size: 64px;
-    margin-bottom: var(--space-3);
+    width: 64px;
+    height: 64px;
+    margin: 0 auto var(--space-4);
+    border-radius: 50%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--green-soft);
+    color: var(--green);
   }
+  .focus-completed-icon svg { width: 30px; height: 30px; stroke: currentColor; fill: none; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
 
   .focus-completed-msg {
-    font-size: 1.25rem;
+    font-size: var(--fs-xl);
     font-weight: 700;
-    color: var(--green);
+    color: var(--green-ink);
     margin-bottom: var(--space-2);
+    letter-spacing: var(--tracking-tight);
   }
 
   .focus-completed-detail {
-    font-size: 13px;
+    font-size: var(--fs-sm);
     color: var(--muted);
     margin-bottom: var(--space-6);
   }
 
-  /* Interruption flash */
-  @keyframes interruptFlash {
-    0%, 100% { background: var(--bg); }
-    50% { background: var(--red-soft); }
+  /* Interruption flash — uses pseudo-element overlay with opacity (compositor-only) */
+  body::before {
+    content: '';
+    position: fixed;
+    inset: 0;
+    background: var(--red-soft);
+    opacity: 0;
+    pointer-events: none;
+    z-index: 9999;
   }
 
-  body.flash {
-    animation: interruptFlash 0.6s ease-out;
+  @keyframes interruptFlash {
+    0%, 100% { opacity: 0; }
+    50% { opacity: 1; }
   }
+
+  body.flash::before { animation: interruptFlash 0.6s ease-out; }
 </style>
 </head>
 <body>
   <div class="focus-card" id="focusActive">
-    <div class="focus-label">专注模式</div>
+    <div class="focus-label">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="13" r="8"/><path d="M12 9v4l2.5 1.5M9.5 2.5h5"/></svg>
+      专注模式
+    </div>
     <div class="focus-timer" id="timerDisplay" aria-live="polite" aria-atomic="true">--:--</div>
     <div class="focus-progress-track">
       <div class="focus-progress-fill" id="progressFill" style="width: 0%"></div>
@@ -181,7 +215,9 @@
   </div>
 
   <div class="focus-card" id="focusCompleted" style="display:none">
-    <div class="focus-completed-icon" role="img" aria-label="专注完成">&#127942;</div>
+    <div class="focus-completed-icon" role="img" aria-label="专注完成">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>
+    </div>
     <div class="focus-completed-msg">专注完成！</div>
     <div class="focus-completed-detail" id="completedDetail"></div>
     <button class="ghost" id="closeBtn" style="min-width:160px;">关闭</button>

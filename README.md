@@ -31,7 +31,7 @@
 - 基于 AI 的浏览行为分析
 - 个性化问题识别
 - 智能优化建议
-- 支持 OpenAI 和 DeepSeek
+- 支持 DeepSeek
 - 历史分析报告存储
 
 ### ⏰ 高级分析
@@ -49,7 +49,7 @@
 - 数据上传到云端后端
 - 支持 AI 分析与高级分析
 - 支持目标进度云端计算
-- 默认云服务器地址：`http://119.29.55.112:8000`
+- 默认后端地址：`http://119.29.55.112:8000`（自用部署地址；可在仪表盘「插件设置 → 后端 API 地址」中覆盖）
 
 ## 🚀 快速开始
 
@@ -84,7 +84,7 @@ python main.py
 ```bash
 cd backend
 cp .env.example .env
-# 编辑 .env，填入你的 OpenAI 或 DeepSeek Key
+# 编辑 .env，填入你的 DeepSeek API Key
 ```
 
 ## 💡 使用指南
@@ -152,6 +152,8 @@ cp .env.example .env
 项目默认使用：
 - `http://119.29.55.112:8000`
 
+> ⚠️ 明文 HTTP 传输意味着浏览记录在网络链路上可被窃听（公共 WiFi、运营商）。若要更安全，可给后端配 HTTPS 域名（反向代理 + 证书），然后在 Dashboard 的"连接设置"中把 `API Base URL` 改为该域名。
+
 如果你使用自己的后端，可以在 Dashboard 的“连接设置”中修改 `API Base URL`。
 
 ## 🤖 AI 智能分析
@@ -159,7 +161,7 @@ cp .env.example .env
 ### 使用条件
 
 - 后端服务已启动
-- 已配置 AI API Key（DeepSeek 或 OpenAI）
+- 已配置 DeepSeek API Key
 - 已同步至少一部分浏览数据到云端
 
 ### 使用方式
@@ -288,7 +290,7 @@ cp .env.example .env
 - FastAPI 0.104.1
 - SQLAlchemy + SQLite
 - Pydantic
-- OpenAI / DeepSeek
+- DeepSeek
 - `httpx==0.27.2`
 
 ### 部署

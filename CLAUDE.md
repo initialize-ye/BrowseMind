@@ -72,7 +72,7 @@ BrowseMind 由 Chrome 扩展前端和 FastAPI 后端两部分组成。
 ## 项目实现注意事项
 - 命名规范：JS 文件/函数/变量用 camelCase，类名用 PascalCase，常量用 SCREAMING_SNAKE_CASE，模块级私有变量用 `_` 前缀（如 `_prefsCache`）。后端 Python 用 snake_case。
 - `dataProcessor.js` 包含 5 个类：`DataProcessor`（数据清洗）、`WebsiteClassifier`（域名分类）、`StatisticsAnalyzer`（统计分析）、`LocalAdvancedAnalyzer`（本地高级分析：时间黑洞+注意力曲线）、`HabitScorer`（习惯评分）。
-- 默认后端地址是 Ubuntu 云服务器 `http://119.29.55.112:8000`，但 popup、dashboard、background 都允许通过 `chrome.storage.local.apiBaseUrl` 覆盖。
+- 默认后端地址是 `http://119.29.55.112:8000`（自用部署，指向自己的服务器；明文 HTTP 有被链路窃听的风险，配 HTTPS 域名更安全），popup、dashboard、background 都允许通过 `chrome.storage.local.apiBaseUrl` 覆盖。
 - 目标进度更新接口使用 query 参数，不是 JSON body：`/api/goals/{user_id}/update-progress?date=YYYY-MM-DD`。
 - 当当前 `userId` 在后端还没有同步数据时，高级分析接口返回 404 是正常情况；前端应将其视为空状态，而不是致命错误。
 - 由于使用 Manifest V3 CSP，不要在扩展页面中引入内联事件处理器或 CDN 脚本。
