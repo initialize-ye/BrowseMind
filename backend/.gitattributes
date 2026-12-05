@@ -1,0 +1,21 @@
+# 保护运维脚本的换行符。
+#
+# 背景：本仓库 core.autocrlf=true，Windows 上 checkout 时 Git 会把 LF 转成 CRLF。
+# 如果 .sh / .service 变成 CRLF，拷到 Ubuntu 上执行会直接报：
+#     /usr/bin/env: 'bash\r': No such file or directory
+#     （或 systemd 报 203/EXEC、ExecStart 失败）
+# 这里强制这些文件在仓库里和工作区里都保持 LF。
+#
+# 注意：只对 backend/ 下的文件生效，不影响前端。
+
+*.sh        text eol=lf
+*.service   text eol=lf
+*.py        text eol=lf
+*.md        text eol=lf
+
+# Windows 批处理必须是 CRLF，否则 cmd.exe 解析会出问题
+*.bat       text eol=crlf
+*.cmd       text eol=crlf
+
+# .env 模板不要被转换（内容对换行不敏感，但保持原样更安全）
+.env.example text eol=lf
