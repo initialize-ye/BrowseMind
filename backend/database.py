@@ -9,6 +9,20 @@ from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker
 from datetime import datetime
 
+from config import logger
+
+
+def local_now():
+    """返回当前本地时间（朴素 datetime）。
+
+    全后端统一使用本地朴素时间作为时间基准：浏览记录的 visit_time 由
+    datetime.fromtimestamp() 写入（本地时间），date 字段由前端按本地日期
+    生成，查询也用本地时间比较。所有创建/更新时间都必须走这里，避免再出现
+    utcnow()（UTC）与 now()/fromtimestamp()（本地）混用导致的 8 小时偏差。
+    """
+    return datetime.now()
+
+
 Base = declarative_base()
 
 
@@ -30,7 +44,7 @@ class BrowsingRecord(Base):
     visit_time = Column(DateTime, nullable=False, index=True)
     duration = Column(Integer, default=0)  # 停留时间（秒）
     date = Column(String(10), index=True)  # YYYY-MM-DD
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=local_now)
 
     def to_dict(self):
         """转换为字典"""
@@ -51,6 +65,10 @@ class BrowsingRecord(Base):
 class AnalysisReport(Base):
     """分析报告模型"""
     __tablename__ = 'analysis_reports'
+    __table_args__ = (
+        # 定时报告去重查询（user_id + report_type + report_date）与历史报告列表查询
+        Index('ix_reports_user_type_date', 'user_id', 'report_type', 'report_date'),
+    )
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     user_id = Column(String(100), nullable=False, index=True)
@@ -73,7 +91,7 @@ class AnalysisReport(Base):
     # 热门网站（JSON格式存储）
     top_domains = Column(Text)  # JSON string
 
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=local_now)
 
     def to_dict(self):
         """转换为字典"""
@@ -110,8 +128,8 @@ class UserGoal(Base):
     date = Column(String(10), nullable=False, index=True)  # YYYY-MM-DD
     is_active = Column(Integer, default=1)  # 是否激活（1=是，0=否）
     notified = Column(Integer, default=0)  # 是否已通知（1=是，0=否）
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=local_now)
+    updated_at = Column(DateTime, default=local_now, onupdate=local_now)
 
     def to_dict(self):
         """转换为字典"""
@@ -132,14 +150,32 @@ class UserGoal(Base):
 
 
 class UserToken(Base):
-    """用户认证 Token"""
+    """用户认证 Token
+
+    token 来源有两种：
+    - source='server'：由 /api/auth/token 服务端签发（secrets.token_urlsafe(32)，高熵）
+    - source='client'：老客户端自行生成后首次写入时自动注册（向后兼容路径）
+
+    revoked=1 表示该 token 已被吊销，认证中间件会直接拒绝。
+    """
     __tablename__ = 'user_tokens'
+    __table_args__ = (
+        Index('ix_user_tokens_user_revoked', 'user_id', 'revoked'),
+    )
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     token = Column(String(64), unique=True, nullable=False, index=True)
     user_id = Column(String(100), nullable=False, index=True)
-    created_at = Column(DateTime, default=datetime.utcnow)
-    last_used_at = Column(DateTime, default=datetime.utcnow)
+    # token 来源：server=服务端签发，client=客户端自报（兼容存量安装）
+    source = Column(String(16), nullable=False, default='client', server_default='client')
+    # 是否已吊销（0=有效，1=已吊销）
+    revoked = Column(Integer, nullable=False, default=0, server_default='0')
+    created_at = Column(DateTime, default=local_now)
+    last_used_at = Column(DateTime, default=local_now)
+
+    @property
+    def is_active(self) -> bool:
+        return not self.revoked
 
 
 class UserSettings(Base):
@@ -149,7 +185,7 @@ class UserSettings(Base):
     id = Column(Integer, primary_key=True, autoincrement=True)
     user_id = Column(String(100), unique=True, nullable=False, index=True)
     settings_json = Column(Text, nullable=False, default='{}')
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    updated_at = Column(DateTime, default=local_now, onupdate=local_now)
 
 
 class UserClassificationRule(Base):
@@ -159,7 +195,7 @@ class UserClassificationRule(Base):
     id = Column(Integer, primary_key=True, autoincrement=True)
     user_id = Column(String(100), unique=True, nullable=False, index=True)
     rules_json = Column(Text, nullable=False, default='{}')
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    updated_at = Column(DateTime, default=local_now, onupdate=local_now)
 
 
 class UserRule(Base):
@@ -169,7 +205,7 @@ class UserRule(Base):
     id = Column(Integer, primary_key=True, autoincrement=True)
     user_id = Column(String(100), unique=True, nullable=False, index=True)
     rules_json = Column(Text, nullable=False, default='[]')
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    updated_at = Column(DateTime, default=local_now, onupdate=local_now)
 
 
 class LeaderboardEntry(Base):
@@ -187,8 +223,8 @@ class LeaderboardEntry(Base):
     focus_duration = Column(Integer, default=0)  # 专注时长（秒）
     focus_sessions = Column(Integer, default=0)  # 专注次数
     total_duration = Column(Integer, default=0)  # 总浏览时长（秒）
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=local_now)
+    updated_at = Column(DateTime, default=local_now, onupdate=local_now)
 
     def to_dict(self):
         return {
@@ -214,16 +250,37 @@ def init_db():
     Base.metadata.create_all(bind=engine)
 
     # 增量迁移：为已有表补上新增列（create_all 不会 ALTER）
+    # 每个 (表, 列, 列定义) 独立尝试，重复执行是安全的
+    migrations = [
+        ('analysis_reports', 'top_domains', 'TEXT'),
+        ('user_tokens', 'source', "VARCHAR(16) NOT NULL DEFAULT 'client'"),
+        ('user_tokens', 'revoked', 'INTEGER NOT NULL DEFAULT 0'),
+    ]
     with engine.connect() as conn:
-        try:
-            conn.execute(text("ALTER TABLE analysis_reports ADD COLUMN top_domains TEXT"))
-            conn.commit()
-            print("迁移：已添加 analysis_reports.top_domains 列")
-        except Exception as e:
-            if "duplicate column" not in str(e).lower():
-                print(f"迁移警告: {e}")
+        for table, column, ddl in migrations:
+            try:
+                conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}"))
+                conn.commit()
+                logger.info("迁移：已添加 %s.%s 列", table, column)
+            except Exception as e:
+                conn.rollback()
+                if "duplicate column" not in str(e).lower() and "already exists" not in str(e).lower():
+                    logger.warning("迁移警告 (%s.%s): %s", table, column, e)
 
-    print("数据库初始化完成")
+        # 增量迁移：为已有库补建新索引（create_all 不会给已存在的表加索引）
+        indexes = [
+            ('ix_reports_user_type_date', 'analysis_reports', 'user_id, report_type, report_date'),
+            ('ix_user_tokens_user_revoked', 'user_tokens', 'user_id, revoked'),
+        ]
+        for name, table, cols in indexes:
+            try:
+                conn.execute(text(f"CREATE INDEX IF NOT EXISTS {name} ON {table} ({cols})"))
+                conn.commit()
+            except Exception as e:
+                conn.rollback()
+                logger.warning("索引迁移警告 (%s): %s", name, e)
+
+    logger.info("数据库初始化完成")
 
 
 def get_db():

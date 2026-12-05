@@ -6,6 +6,7 @@ BrowseMind 后端单元测试
 import pytest
 import json
 import os
+import re
 from datetime import datetime, timedelta
 from unittest.mock import patch
 
@@ -69,6 +70,21 @@ def override_db(db_engine, db_session_factory):
     db_module.engine = old_engine
     db_module.SessionLocal = old_session_local
     app.dependency_overrides.clear()
+
+
+@pytest.fixture(scope="function", autouse=True)
+def disable_rate_limiter():
+    """测试中关闭速率限制。
+
+    slowapi 的计数器是进程级共享的，全量跑测试时同一 IP（testclient）会
+    累计触发 429，与被测逻辑无关。生产环境不受影响。
+    """
+    import main as main_mod
+    limiter = main_mod.limiter
+    was_enabled = getattr(limiter, 'enabled', True)
+    limiter.enabled = False
+    yield
+    limiter.enabled = was_enabled
 
 
 @pytest.fixture
@@ -419,12 +435,38 @@ class TestAuth:
         assert resp.status_code == 200
 
     def test_get_no_auth_required(self, client, test_user_id):
+        """无 token 的 GET 保持放行（兼容老客户端）"""
         resp = client.get(f"/api/records/{test_user_id}")
         assert resp.status_code == 200
 
     def test_write_requires_token(self, client, test_user_id, sample_records):
         resp = client.post("/api/upload", json={"user_id": test_user_id, "records": sample_records})
         assert resp.status_code == 401
+
+    def test_token_cannot_write_other_user(self, client, test_user_id, sample_records):
+        """用 A 的 token 向 B 写入数据应被拒绝（403）"""
+        headers = {"X-Auth-Token": "token-of-A"}
+        # token-of-A 首次绑定到 test_user_id
+        client.post("/api/upload", json={"user_id": test_user_id, "records": sample_records}, headers=headers)
+        # 用同一 token 写另一个用户 -> 越权
+        resp = client.post("/api/upload", json={"user_id": "victim_user", "records": sample_records}, headers=headers)
+        assert resp.status_code == 403
+
+    def test_token_cannot_read_other_user(self, client, test_user_id, sample_records):
+        """用 A 的 token 读取 B 的数据应被拒绝（403）"""
+        headers = {"X-Auth-Token": "token-of-A"}
+        client.post("/api/upload", json={"user_id": test_user_id, "records": sample_records}, headers=headers)
+        # 带 token 访问另一个用户的记录
+        resp = client.get("/api/records/victim_user", headers=headers)
+        assert resp.status_code == 403
+
+    def test_token_can_access_own_user(self, client, test_user_id, sample_records):
+        """token 可正常访问自己绑定的用户（回归保护）"""
+        headers = {"X-Auth-Token": "token-of-A"}
+        client.post("/api/upload", json={"user_id": test_user_id, "records": sample_records}, headers=headers)
+        resp = client.get(f"/api/records/{test_user_id}", headers=headers)
+        assert resp.status_code == 200
+        assert len(resp.json()) == 3
 
 
 # ==================== 高级分析 API ====================
@@ -508,11 +550,14 @@ class TestEdgeCases:
         resp = client.post("/api/upload", json={"user_id": test_user_id, "records": records}, headers=auth_headers)
         assert resp.status_code == 200
 
-    def test_concurrent_uploads_different_users(self, client, auth_headers, sample_records):
+    def test_concurrent_uploads_different_users(self, client, sample_records):
+        """不同用户（各自 token）并发上传应互不干扰"""
         for i in range(5):
+            # 每个用户使用自己绑定的 token（token 与 user_id 一一对应）
+            headers = {"X-Auth-Token": f"token-concurrent-{i}"}
             resp = client.post("/api/upload", json={
                 "user_id": f"concurrent_user_{i}", "records": sample_records
-            }, headers=auth_headers)
+            }, headers=headers)
             assert resp.status_code == 200
 
     def test_goal_for_past_date(self, client, auth_headers, test_user_id):
@@ -820,7 +865,7 @@ class TestAIAnalyzer:
 
     def test_parse_ai_response_normal(self):
         """正常 AI 响应解析"""
-        analyzer = AIAnalyzer(api_key="test", provider="deepseek")
+        analyzer = AIAnalyzer(api_key="test")
         content = """## 行为总结
 用户的浏览习惯总体健康，编程类网站访问较多。
 
@@ -839,7 +884,7 @@ class TestAIAnalyzer:
 
     def test_parse_ai_response_empty_sections(self):
         """空章节应使用默认值"""
-        analyzer = AIAnalyzer(api_key="test", provider="deepseek")
+        analyzer = AIAnalyzer(api_key="test")
         content = "没有结构化内容"
         result = analyzer._parse_ai_response(content)
         assert result["summary"] == "您的浏览习惯总体良好。"
@@ -848,7 +893,7 @@ class TestAIAnalyzer:
 
     def test_parse_ai_response_numbered_items(self):
         """应能解析编号列表"""
-        analyzer = AIAnalyzer(api_key="test", provider="deepseek")
+        analyzer = AIAnalyzer(api_key="test")
         content = """## 行为总结
 用户浏览习惯良好。
 
@@ -865,7 +910,7 @@ class TestAIAnalyzer:
 
     def test_parse_ai_response_deduplication(self):
         """重复项应被去重"""
-        analyzer = AIAnalyzer(api_key="test", provider="deepseek")
+        analyzer = AIAnalyzer(api_key="test")
         content = """## 发现的问题
 - 娱乐时间偏长
 - 娱乐时间偏长"""
@@ -874,7 +919,7 @@ class TestAIAnalyzer:
 
     def test_get_fallback_analysis_high_entertainment(self):
         """高娱乐占比应触发问题提示"""
-        analyzer = AIAnalyzer(api_key="test", provider="deepseek")
+        analyzer = AIAnalyzer(api_key="test")
         category_stats = [
             {"category": "entertainment", "percentage": 50, "total_duration": 5000, "visits": 30},
             {"category": "coding", "percentage": 30, "total_duration": 3000, "visits": 20},
@@ -886,7 +931,7 @@ class TestAIAnalyzer:
 
     def test_get_fallback_analysis_low_learning(self):
         """低学习占比应触发问题提示"""
-        analyzer = AIAnalyzer(api_key="test", provider="deepseek")
+        analyzer = AIAnalyzer(api_key="test")
         category_stats = [
             {"category": "entertainment", "percentage": 20, "total_duration": 2000, "visits": 15},
             {"category": "coding", "percentage": 60, "total_duration": 6000, "visits": 40},
@@ -897,7 +942,7 @@ class TestAIAnalyzer:
 
     def test_get_fallback_analysis_long_duration(self):
         """超长浏览时间应触发问题提示"""
-        analyzer = AIAnalyzer(api_key="test", provider="deepseek")
+        analyzer = AIAnalyzer(api_key="test")
         category_stats = [
             {"category": "coding", "percentage": 100, "total_duration": 30000, "visits": 100}
         ]
@@ -906,7 +951,7 @@ class TestAIAnalyzer:
 
     def test_get_fallback_analysis_healthy(self):
         """健康的浏览习惯应返回正面反馈"""
-        analyzer = AIAnalyzer(api_key="test", provider="deepseek")
+        analyzer = AIAnalyzer(api_key="test")
         category_stats = [
             {"category": "coding", "percentage": 40, "total_duration": 4000, "visits": 30},
             {"category": "learning", "percentage": 30, "total_duration": 3000, "visits": 20},
@@ -918,13 +963,13 @@ class TestAIAnalyzer:
 
     def test_get_fallback_analysis_empty_stats(self):
         """空统计应使用默认值"""
-        analyzer = AIAnalyzer(api_key="test", provider="deepseek")
+        analyzer = AIAnalyzer(api_key="test")
         result = analyzer._get_fallback_analysis([], 0)
         assert "其他" in result["summary"] or "0小时" in result["summary"]
 
     def test_get_category_name(self):
         """分类名映射应正确"""
-        analyzer = AIAnalyzer(api_key="test", provider="deepseek")
+        analyzer = AIAnalyzer(api_key="test")
         assert analyzer._get_category_name("learning") == "学习"
         assert analyzer._get_category_name("coding") == "编程"
         assert analyzer._get_category_name("entertainment") == "娱乐"
@@ -934,7 +979,7 @@ class TestAIAnalyzer:
 
     def test_build_analysis_prompt(self):
         """prompt 构建应包含关键信息"""
-        analyzer = AIAnalyzer(api_key="test", provider="deepseek")
+        analyzer = AIAnalyzer(api_key="test")
         category_stats = [
             {"category": "coding", "percentage": 50, "total_duration": 5000, "visits": 30}
         ]
@@ -948,11 +993,384 @@ class TestAIAnalyzer:
 
     def test_build_analysis_prompt_empty_stats(self):
         """空统计的 prompt 不应崩溃"""
-        analyzer = AIAnalyzer(api_key="test", provider="deepseek")
+        analyzer = AIAnalyzer(api_key="test")
         prompt = analyzer._build_analysis_prompt([], 0, [], "7天")
         assert "7天" in prompt
 
-    def test_unsupported_provider(self):
-        """不支持的 provider 应抛出 ValueError"""
-        with pytest.raises(ValueError, match="不支持"):
-            AIAnalyzer(api_key="test", provider="unsupported")
+    def test_fixed_to_deepseek(self, monkeypatch):
+        """AI 服务固定为 DeepSeek：base_url 与默认模型应为 DeepSeek 官方值"""
+        monkeypatch.delenv("AI_MODEL", raising=False)  # 隔离本机 .env，避免真实配置干扰
+        analyzer = AIAnalyzer(api_key="test")
+        assert "deepseek.com" in str(analyzer.client.base_url)
+        assert analyzer.model == "deepseek-v4-flash"
+
+    def test_model_overridable_via_env(self, monkeypatch):
+        """AI_MODEL 环境变量可切换模型（deepseek-reasoner）"""
+        monkeypatch.setenv("AI_MODEL", "deepseek-v4-pro")
+        analyzer = AIAnalyzer(api_key="test")
+        assert analyzer.model == "deepseek-v4-pro"
+
+    def test_explicit_model_arg_wins(self, monkeypatch):
+        """显式传入 model 优先于环境变量"""
+        monkeypatch.setenv("AI_MODEL", "deepseek-v4-pro")
+        analyzer = AIAnalyzer(api_key="test", model="deepseek-v4-flash")
+        assert analyzer.model == "deepseek-v4-flash"
+
+
+# ==================== 健康检查 ====================
+
+class TestHealth:
+    def test_health_ok(self, client):
+        resp = client.get("/health")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["status"] == "ok"
+        assert data["database"] == "ok"
+        assert "version" in data
+
+    def test_health_no_auth_required(self, client):
+        """健康检查不应要求 token"""
+        resp = client.get("/health")
+        assert resp.status_code == 200
+
+    def test_health_no_sensitive_info(self, client):
+        """健康检查不应暴露敏感信息（密钥、user_id、数据库路径等）"""
+        body = client.get("/health").text
+        for forbidden in ("AI_API_KEY", "token", "user_id", "sqlite", "browsemind.db"):
+            assert forbidden not in body
+
+
+# ==================== 服务端签发 token ====================
+
+class TestAuthToken:
+    def test_issue_token(self, client):
+        resp = client.post("/api/auth/token", json={"user_id": "new_user_1"})
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["user_id"] == "new_user_1"
+        assert data["source"] == "server"
+        # secrets.token_urlsafe(32) -> 43 字符高熵 token
+        assert len(data["token"]) >= 40
+
+    def test_issue_token_missing_user_id(self, client):
+        resp = client.post("/api/auth/token", json={})
+        assert resp.status_code == 400
+
+    def test_issued_token_is_bound_and_usable(self, client, sample_records):
+        token = client.post("/api/auth/token", json={"user_id": "bound_user"}).json()["token"]
+        headers = {"X-Auth-Token": token}
+        # 写自己的数据 OK
+        assert client.post(
+            "/api/upload", json={"user_id": "bound_user", "records": sample_records}, headers=headers
+        ).status_code == 200
+        # 写别人的数据 403
+        assert client.post(
+            "/api/upload", json={"user_id": "other_user", "records": sample_records}, headers=headers
+        ).status_code == 403
+
+    def test_token_rotation_requires_same_user(self, client):
+        token = client.post("/api/auth/token", json={"user_id": "rot_user"}).json()["token"]
+        headers = {"X-Auth-Token": token}
+        # 同用户轮换 OK
+        assert client.post("/api/auth/token", json={"user_id": "rot_user"}, headers=headers).status_code == 200
+        # 跨用户签发被拒
+        assert client.post("/api/auth/token", json={"user_id": "someone_else"}, headers=headers).status_code == 403
+
+    def test_tokens_are_unique(self, client):
+        t1 = client.post("/api/auth/token", json={"user_id": "u_uniq"}).json()["token"]
+        t2 = client.post("/api/auth/token", json={"user_id": "u_uniq"}).json()["token"]
+        assert t1 != t2
+
+    def test_legacy_client_token_still_works(self, client, test_user_id, sample_records):
+        """向后兼容：客户端自报 token 的首次自动注册路径必须继续可用"""
+        resp = client.post(
+            "/api/upload",
+            json={"user_id": test_user_id, "records": sample_records},
+            headers={"X-Auth-Token": "legacy-self-generated-token"}
+        )
+        assert resp.status_code == 200
+
+    def test_revoke_token(self, client, test_user_id, sample_records):
+        token = client.post("/api/auth/token", json={"user_id": "revoke_user"}).json()["token"]
+        headers = {"X-Auth-Token": token}
+        client.post("/api/upload", json={"user_id": "revoke_user", "records": sample_records}, headers=headers)
+        resp = client.post("/api/auth/revoke", json={}, headers=headers)
+        assert resp.status_code == 200
+        assert resp.json()["revoked"] >= 1
+        # 吊销后立即失效
+        assert client.get("/api/records/revoke_user", headers=headers).status_code == 401
+
+    def test_revoke_requires_token(self, client):
+        assert client.post("/api/auth/revoke", json={}).status_code == 401
+
+    def test_revoke_other_users_token_forbidden(self, client):
+        t_a = client.post("/api/auth/token", json={"user_id": "user_a"}).json()["token"]
+        t_b = client.post("/api/auth/token", json={"user_id": "user_b"}).json()["token"]
+        resp = client.post("/api/auth/revoke", json={"token": t_a}, headers={"X-Auth-Token": t_b})
+        assert resp.status_code == 404
+        # A 的 token 仍然可用
+        assert client.get("/api/records/user_a", headers={"X-Auth-Token": t_a}).status_code == 200
+
+
+# ==================== 导出完整性 ====================
+
+class TestExportCompleteness:
+    def test_export_covers_all_data_types(self, client, sample_records):
+        token = client.post("/api/auth/token", json={"user_id": "exp_user"}).json()["token"]
+        headers = {"X-Auth-Token": token}
+        client.post("/api/upload", json={"user_id": "exp_user", "records": sample_records}, headers=headers)
+        client.put("/api/settings/exp_user", json={"theme": "dark"}, headers=headers)
+        client.put("/api/classification-rules/exp_user", json={"r": 1}, headers=headers)
+        client.put("/api/rules/exp_user", json={"rules": '[{"id":1}]'}, headers=headers)
+        client.post("/api/leaderboard/exp_user", json={"display_name": "me"}, headers=headers)
+
+        data = client.get("/api/export/exp_user?format=json", headers=headers).json()
+        for key in ("records", "reports", "goals", "settings",
+                    "classification_rules", "rules", "leaderboard", "counts"):
+            assert key in data, f"导出缺少 {key}"
+        assert data["settings"] == {"theme": "dark"}
+        assert data["classification_rules"] == {"r": 1}
+        assert data["rules"] == [{"id": 1}]
+        assert len(data["leaderboard"]) == 1
+        assert data["counts"]["records"] == 3
+
+    def test_export_empty_user_returns_all_keys(self, client):
+        data = client.get("/api/export/nobody_at_all?format=json").json()
+        assert data["records"] == []
+        assert data["settings"] == {}
+        assert data["rules"] == []
+        assert data["leaderboard"] == []
+
+
+# ==================== HTTPS 强制 ====================
+
+class TestHTTPSEnforcement:
+    def test_http_write_rejected_when_required(self, client, test_user_id, sample_records):
+        import main as main_mod
+        with patch.object(main_mod, 'REQUIRE_HTTPS', True):
+            resp = client.post(
+                "/api/upload",
+                json={"user_id": test_user_id, "records": sample_records},
+                headers={"X-Auth-Token": "https-test", "X-Forwarded-Proto": "http"}
+            )
+        assert resp.status_code == 403
+        assert "HTTPS" in resp.json()["detail"]
+
+    def test_https_write_allowed_when_required(self, client, test_user_id, sample_records):
+        import main as main_mod
+        with patch.object(main_mod, 'REQUIRE_HTTPS', True):
+            resp = client.post(
+                "/api/upload",
+                json={"user_id": test_user_id, "records": sample_records},
+                headers={"X-Auth-Token": "https-test-2", "X-Forwarded-Proto": "https"}
+            )
+        assert resp.status_code == 200
+
+    def test_http_export_rejected_when_required(self, client, test_user_id):
+        import main as main_mod
+        with patch.object(main_mod, 'REQUIRE_HTTPS', True):
+            resp = client.get(
+                f"/api/export/{test_user_id}",
+                headers={"X-Forwarded-Proto": "http"}
+            )
+        assert resp.status_code == 403
+
+    def test_http_read_allowed_when_required(self, client, test_user_id):
+        """只读查询不拦截，避免误伤老客户端的读取"""
+        import main as main_mod
+        with patch.object(main_mod, 'REQUIRE_HTTPS', True):
+            resp = client.get(
+                f"/api/records/{test_user_id}",
+                headers={"X-Forwarded-Proto": "http"}
+            )
+        assert resp.status_code == 200
+
+    def test_loopback_not_affected(self, client, test_user_id, sample_records):
+        """本机回环直连（无代理头）不应被误伤"""
+        import main as main_mod
+        with patch.object(main_mod, 'REQUIRE_HTTPS', True):
+            resp = client.post(
+                "/api/upload",
+                json={"user_id": test_user_id, "records": sample_records},
+                headers={"X-Auth-Token": "loopback-token"}
+            )
+        assert resp.status_code == 200
+
+    def test_disabled_by_default_in_dev(self, client, test_user_id, sample_records):
+        import main as main_mod
+        assert main_mod.REQUIRE_HTTPS is False
+        resp = client.post(
+            "/api/upload",
+            json={"user_id": test_user_id, "records": sample_records},
+            headers={"X-Auth-Token": "dev-token", "X-Forwarded-Proto": "http"}
+        )
+        assert resp.status_code == 200
+
+    def test_hsts_header_on_https(self, client, test_user_id):
+        import main as main_mod
+        with patch.object(main_mod, 'REQUIRE_HTTPS', True):
+            resp = client.get("/health", headers={"X-Forwarded-Proto": "https"})
+        assert resp.status_code == 200
+        assert "max-age" in resp.headers.get("strict-transport-security", "")
+
+    def test_multi_hop_forwarded_proto(self, client, test_user_id, sample_records):
+        """多级代理：X-Forwarded-Proto 可能形如 'https,http'，取第一个值"""
+        import main as main_mod
+        with patch.object(main_mod, 'REQUIRE_HTTPS', True):
+            resp = client.post(
+                "/api/upload",
+                json={"user_id": test_user_id, "records": sample_records},
+                headers={"X-Auth-Token": "hop-token", "X-Forwarded-Proto": "https, http"}
+            )
+        assert resp.status_code == 200
+
+
+# ==================== CORS 白名单 ====================
+
+class TestCORSConfig:
+    def test_dev_mode_permissive(self, monkeypatch):
+        import config
+        monkeypatch.delenv('ALLOWED_EXTENSION_IDS', raising=False)
+        monkeypatch.delenv('ALLOWED_ORIGINS', raising=False)
+        monkeypatch.setattr(config, 'IS_PRODUCTION', False)
+        cfg = config.build_cors_config()
+        assert cfg['allow_origin_regex'] is not None
+        assert "chrome-extension://.*" in cfg['allow_origin_regex']
+        assert "localhost" in cfg['allow_origin_regex']
+
+    def test_production_requires_whitelist(self, monkeypatch):
+        import config
+        monkeypatch.delenv('ALLOWED_EXTENSION_IDS', raising=False)
+        monkeypatch.delenv('ALLOWED_ORIGINS', raising=False)
+        monkeypatch.setattr(config, 'IS_PRODUCTION', True)
+        cfg = config.build_cors_config()
+        # 生产环境未配置白名单 -> 不放行任何扩展源
+        assert cfg['allow_origin_regex'] is None
+        assert cfg['extension_ids'] == []
+
+    def test_whitelist_only_allows_listed_ids(self, monkeypatch):
+        import config
+        ext_id = "abcdefghijklmnopabcdefghijklmnop"
+        other_id = "ponmlkjihgfedcbaponmlkjihgfedcba"
+        monkeypatch.setenv('ALLOWED_EXTENSION_IDS', ext_id)
+        monkeypatch.delenv('ALLOWED_ORIGINS', raising=False)
+        monkeypatch.setattr(config, 'IS_PRODUCTION', True)
+        cfg = config.build_cors_config()
+        pattern = re.compile(cfg['allow_origin_regex'])
+        assert pattern.fullmatch(f"chrome-extension://{ext_id}")
+        assert not pattern.fullmatch(f"chrome-extension://{other_id}")
+        # 生产环境不放行 localhost
+        assert not pattern.fullmatch("http://localhost:3000")
+
+    def test_invalid_extension_id_ignored(self, monkeypatch):
+        import config
+        monkeypatch.setenv('ALLOWED_EXTENSION_IDS', 'not-a-valid-id,!!!')
+        monkeypatch.setattr(config, 'IS_PRODUCTION', True)
+        cfg = config.build_cors_config()
+        assert cfg['extension_ids'] == []
+
+    def test_extension_url_prefix_accepted(self, monkeypatch):
+        import config
+        ext_id = "abcdefghijklmnopabcdefghijklmnop"
+        monkeypatch.setenv('ALLOWED_EXTENSION_IDS', f"chrome-extension://{ext_id}")
+        monkeypatch.setattr(config, 'IS_PRODUCTION', True)
+        assert config.build_cors_config()['extension_ids'] == [ext_id]
+
+    def test_allowed_origins_env(self, monkeypatch):
+        import config
+        monkeypatch.setenv('ALLOWED_EXTENSION_IDS', 'abcdefghijklmnopabcdefghijklmnop')
+        monkeypatch.setenv('ALLOWED_ORIGINS', 'https://browsemind.app, https://www.browsemind.app')
+        monkeypatch.setattr(config, 'IS_PRODUCTION', True)
+        cfg = config.build_cors_config()
+        assert "https://browsemind.app" in cfg['allow_origins']
+
+    def test_cors_headers_present_on_error(self, client):
+        """认证失败（401）的响应也应带 CORS 头，否则浏览器只能看到 CORS 错误"""
+        resp = client.post(
+            "/api/upload",
+            json={"user_id": "x", "records": []},
+            headers={"Origin": "http://localhost:5173"}
+        )
+        assert resp.status_code == 401
+        assert resp.headers.get("access-control-allow-origin") == "http://localhost:5173"
+
+
+# ==================== 配置校验与日志脱敏 ====================
+
+class TestConfigValidation:
+    def test_missing_ai_key_warns(self, monkeypatch):
+        import config
+        monkeypatch.delenv('AI_API_KEY', raising=False)
+        warnings = config.validate_config()
+        assert any("AI_API_KEY" in w for w in warnings)
+
+    def test_production_warns_without_extension_ids(self, monkeypatch):
+        import config
+        monkeypatch.setenv('AI_API_KEY', 'x')
+        monkeypatch.delenv('ALLOWED_EXTENSION_IDS', raising=False)
+        monkeypatch.delenv('ALLOWED_ORIGINS', raising=False)
+        monkeypatch.setattr(config, 'IS_PRODUCTION', True)
+        warnings = config.validate_config()
+        assert any("ALLOWED_EXTENSION_IDS" in w for w in warnings)
+
+    def test_no_warnings_when_configured(self, monkeypatch):
+        import config
+        monkeypatch.setenv('AI_API_KEY', 'x')
+        monkeypatch.delenv('AI_PROVIDER', raising=False)  # 隔离本机 .env
+        monkeypatch.setenv('AI_MODEL', 'deepseek-v4-flash')
+        monkeypatch.setenv('ALLOWED_EXTENSION_IDS', 'abcdefghijklmnopabcdefghijklmnop')
+        monkeypatch.setenv('ALLOWED_ORIGINS', 'https://browsemind.app')
+        monkeypatch.setenv('REQUIRE_TOKEN_FOR_READ', 'true')
+        monkeypatch.setattr(config, 'IS_PRODUCTION', True)
+        assert config.validate_config() == []
+
+    def test_warns_on_unsupported_provider(self, monkeypatch):
+        """遗留的 AI_PROVIDER=openai 应给出迁移提示"""
+        import config
+        monkeypatch.setenv('AI_API_KEY', 'x')
+        monkeypatch.setenv('AI_PROVIDER', 'openai')
+        warnings = config.validate_config()
+        assert any("AI_PROVIDER" in w and "DeepSeek" in w for w in warnings)
+
+    def test_warns_on_invalid_model_name(self, monkeypatch):
+        """非 DeepSeek 官方模型名应告警（避免静默回退到规则分析）"""
+        import config
+        monkeypatch.setenv('AI_API_KEY', 'x')
+        monkeypatch.delenv('AI_PROVIDER', raising=False)
+        monkeypatch.setenv('AI_MODEL', 'gpt-4o-mini')
+        warnings = config.validate_config()
+        assert any("AI_MODEL" in w and "deepseek-v4-flash" in w for w in warnings)
+
+    def test_warns_on_deprecated_model_name(self, monkeypatch):
+        """已于 2026-07-24 停用的旧模型名应给出迁移提示"""
+        import config
+        monkeypatch.setenv('AI_API_KEY', 'x')
+        monkeypatch.delenv('AI_PROVIDER', raising=False)
+        monkeypatch.setenv('AI_MODEL', 'deepseek-chat')
+        warnings = config.validate_config()
+        assert any("停用" in w and "deepseek-v4-flash" in w for w in warnings)
+
+    def test_mask_token_never_leaks(self):
+        import config
+        raw = "super-secret-token-value-12345"
+        masked = config.mask_token(raw)
+        assert raw not in masked
+        assert "supe" in masked  # 只保留前 4 位便于排查
+        assert "secret" not in masked
+
+    def test_mask_token_short(self):
+        import config
+        assert config.mask_token("ab") == "**"
+        assert config.mask_token("") == "<empty>"
+
+    def test_token_not_printed_in_full(self, client, sample_records, capsys):
+        """日志中不得出现完整 token"""
+        token = client.post("/api/auth/token", json={"user_id": "log_user"}).json()["token"]
+        client.post(
+            "/api/upload",
+            json={"user_id": "log_user", "records": sample_records},
+            headers={"X-Auth-Token": token}
+        )
+        captured = capsys.readouterr()
+        assert token not in captured.out
+        assert token not in captured.err

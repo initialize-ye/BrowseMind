@@ -148,10 +148,13 @@ class AttentionCurveAnalyzer:
         for record in records:
             # 解析访问时间
             visit_time = record.get('visit_time')
+            # 统一按本地朴素时间取小时，与 visit_time 的存储口径一致
             if isinstance(visit_time, str):
                 try:
-                    dt = datetime.fromisoformat(visit_time.replace('Z', '+00:00'))
-                except:
+                    # 去掉 UTC 后缀后按本地时间解析：ISO 字符串来自本地
+                    # datetime.isoformat()，带 Z 的旧数据也按本地墙上时间处理
+                    dt = datetime.fromisoformat(visit_time.replace('Z', ''))
+                except (ValueError, TypeError):
                     continue
             elif isinstance(visit_time, (int, float)):
                 dt = datetime.fromtimestamp(visit_time / 1000)

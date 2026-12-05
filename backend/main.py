@@ -13,14 +13,28 @@ from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
 from sqlalchemy.orm import Session
+from sqlalchemy import text as sa_text
 from datetime import datetime, timedelta
 from typing import List
 import csv
 import io
 import json
 import os
+import secrets
 
-from database import init_db, get_db, SessionLocal, BrowsingRecord, AnalysisReport, UserGoal, UserToken, UserSettings, UserClassificationRule, UserRule, LeaderboardEntry
+from config import (
+    logger,
+    mask_token,
+    mask_user_id,
+    validate_config,
+    build_cors_config,
+    REQUIRE_HTTPS,
+    REQUIRE_TOKEN_FOR_READ,
+    IS_PRODUCTION,
+    ENV,
+    DATA_RETENTION_DAYS as _CFG_DATA_RETENTION_DAYS,
+)
+from database import init_db, get_db, SessionLocal, local_now, BrowsingRecord, AnalysisReport, UserGoal, UserToken, UserSettings, UserClassificationRule, UserRule, LeaderboardEntry
 from schemas import (
     BrowsingRecordBatch,
     BrowsingRecordResponse,
@@ -37,11 +51,13 @@ from schemas import (
 from ai_analyzer import AIAnalyzer
 from advanced_analyzer import AdvancedAnalyzer
 
+APP_VERSION = "1.0.0"
+
 # 创建 FastAPI 应用
 app = FastAPI(
     title="BrowseMind API",
     description="浏览行为分析后端服务",
-    version="1.0.0"
+    version=APP_VERSION
 )
 
 # 速率限制
@@ -49,135 +65,244 @@ limiter = Limiter(key_func=get_remote_address, default_limits=["200/minute"])
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
-# 配置 CORS（Chrome 扩展 + 本地开发）
+# 不需要认证的路径（公开端点）
+AUTH_SKIP_PATHS = ['/', '/health', '/docs', '/openapi.json', '/redoc']
+
+# 禁止"首次自动注册 token"的路径前缀：这些端点必须使用已绑定且有效的 token，
+# 否则攻击者可以用任意新 token 冒充他人执行破坏性操作（如删除账号数据）。
+STRICT_AUTH_PREFIXES = ('/api/auth/revoke',)
+
+# 写操作方法集合（用于 HTTPS 强制判断）
+WRITE_METHODS = ('POST', 'PUT', 'PATCH', 'DELETE')
+
+# 本机回环地址：这些来源的直连请求不视为公网明文传输
+LOOPBACK_HOSTS = ('127.0.0.1', '::1', 'localhost', 'testclient', 'testserver')
+
+
+def _json_error(detail: str, status_code: int, headers: dict = None) -> StreamingResponse:
+    """构造 JSON 错误响应（中间件内不能直接用 HTTPException）"""
+    return StreamingResponse(
+        iter([json.dumps({"detail": detail}, ensure_ascii=False)]),
+        status_code=status_code,
+        media_type="application/json",
+        headers=headers
+    )
+
+
+def _extract_user_id_from_path(path: str, method: str, body_data: dict, db) -> str:
+    """从请求中提取目标 user_id。
+
+    - 路径中直接带 user_id 的端点（records/analysis/stats/goals 等）
+    - PUT/DELETE /api/goals/{goal_id} 需查库反查所属 user_id
+    - /api/upload 等从 body 取
+    """
+    parts = [p for p in path.strip('/').split('/') if p]
+    user_id_keywords = (
+        'upload', 'ai-analysis', 'export', 'leaderboard', 'records',
+        'analysis', 'stats', 'reports', 'advanced-analysis', 'goals',
+        'settings', 'classification-rules', 'rules'
+    )
+    for i, part in enumerate(parts):
+        if part == 'goals' and i + 1 < len(parts):
+            # /api/goals/{user_id}/update-progress 或 POST /api/goals/{user_id}
+            if (i + 2 < len(parts) and parts[i + 2] == 'update-progress') or method == 'POST':
+                return parts[i + 1]
+            # PUT/DELETE /api/goals/{goal_id} -> 查库反查
+            if method in ('PUT', 'DELETE'):
+                try:
+                    goal = db.query(UserGoal).filter(UserGoal.id == int(parts[i + 1])).first()
+                    return goal.user_id if goal else None
+                except (ValueError, TypeError):
+                    return None
+            return parts[i + 1]
+        if part in user_id_keywords and i + 1 < len(parts):
+            return parts[i + 1]
+    return (body_data or {}).get('user_id')
+
+
+def _is_secure_request(request: Request) -> bool:
+    """判断请求是否经由 HTTPS。
+
+    优先信任反向代理注入的 X-Forwarded-Proto（取第一个值，兼容多级代理），
+    其次看 Forwarded 头，最后回退到 ASGI scope 的 scheme。
+
+    本机回环直连（无任何代理头）视为安全，避免误伤本地开发与本机健康检查。
+    """
+    forwarded_proto = request.headers.get('x-forwarded-proto') or request.headers.get('x-forwarded-protocol')
+    if forwarded_proto:
+        first = forwarded_proto.split(',')[0].strip().lower()
+        return first == 'https'
+
+    forwarded = request.headers.get('forwarded')
+    if forwarded:
+        for part in forwarded.split(';'):
+            kv = part.strip()
+            if kv.lower().startswith('proto='):
+                return kv.split('=', 1)[1].strip().strip('"').lower() == 'https'
+        # 有 Forwarded 头但没有 proto 段：保守起见视为不安全
+        return False
+
+    client_host = request.client.host if request.client else None
+    if client_host in LOOPBACK_HOSTS:
+        return True
+
+    return request.url.scheme == 'https'
+
+
+class HTTPSMiddleware(BaseHTTPMiddleware):
+    """生产环境强制 HTTPS：拒绝明文 HTTP 的用户数据上传与下载。
+
+    - 仅在 REQUIRE_HTTPS=true 时生效（生产环境默认开启，开发环境默认关闭）
+    - 拦截所有写操作，以及数据导出接口（防止明文下载用户数据）
+    - 正确识别反向代理的 X-Forwarded-Proto；本机回环直连不误伤
+    """
+    async def dispatch(self, request: Request, call_next):
+        if not REQUIRE_HTTPS:
+            return await call_next(request)
+
+        path = request.url.path
+        method = request.method
+        # 公开端点、预检请求、只读查询不受影响
+        needs_https = (
+            method in WRITE_METHODS
+            or path.startswith('/api/export')
+        )
+        if needs_https and not _is_secure_request(request):
+            logger.warning("拒绝明文 HTTP 请求: %s %s", method, path)
+            return _json_error(
+                "检测到明文 HTTP 传输，用户数据必须通过 HTTPS 上传，请将请求升级为 HTTPS",
+                403,
+                headers={"Strict-Transport-Security": "max-age=31536000; includeSubDomains"}
+            )
+
+        response = await call_next(request)
+        # 为已加密的响应补上 HSTS 头
+        if _is_secure_request(request):
+            response.headers.setdefault(
+                "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
+            )
+        return response
+
+
+class AuthMiddleware(BaseHTTPMiddleware):
+    """Token 认证中间件：token 与 user_id 绑定，防止跨用户越权访问。"""
+    async def dispatch(self, request: Request, call_next):
+        path = request.url.path
+        method = request.method
+        # 跳过公开路径与 CORS 预检
+        if (method == 'OPTIONS' or path in AUTH_SKIP_PATHS
+                or path.startswith('/docs') or path.startswith('/openapi') or path.startswith('/redoc')
+                or path.startswith('/api/auth/token')):
+            return await call_next(request)
+
+        token = request.headers.get('X-Auth-Token')
+        is_get = method == 'GET'
+        is_strict = path.startswith(STRICT_AUTH_PREFIXES)
+
+        # 渐进兼容：无 token 的 GET（含匿名排行榜）保持放行；写操作必须有 token
+        # 开启 REQUIRE_TOKEN_FOR_READ 后（建议生产环境），读接口也必须带 token
+        if not token:
+            if is_get and not REQUIRE_TOKEN_FOR_READ and not is_strict:
+                return await call_next(request)
+            return _json_error("缺少认证 token（X-Auth-Token header）", 401)
+
+        # 读取 body 一次（后续 handler 仍需读到），用于提取 user_id。
+        # Starlette 的 BaseHTTPMiddleware 用 _CachedRequest 包装请求：
+        # 调用 request.body() 后 body 会被缓存，并通过 wrapped_receive 自动
+        # 回放给下游 handler，因此这里不需要（也不能）手动替换 request._receive。
+        body = await request.body()
+        body_data = None
+        if body:
+            try:
+                body_data = json.loads(body)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                pass
+
+        db = SessionLocal()
+        try:
+            target_user_id = _extract_user_id_from_path(path, method, body_data, db)
+            existing = db.query(UserToken).filter(UserToken.token == token).first()
+            if existing:
+                # 已吊销的 token 直接拒绝
+                if existing.revoked:
+                    return _json_error("token 已失效，请重新获取", 401)
+                # 核心校验：token 只能访问其绑定的 user_id
+                if target_user_id and existing.user_id != target_user_id:
+                    logger.warning(
+                        "越权访问被拒绝: token=%s 绑定=%s 目标=%s %s %s",
+                        mask_token(token), mask_user_id(existing.user_id),
+                        mask_user_id(target_user_id), method, path
+                    )
+                    return _json_error("token 与目标用户不匹配", 403)
+                existing.last_used_at = local_now()
+                db.commit()
+            elif is_get:
+                # 未注册 token 的 GET：无绑定关系可校验，放行（兼容老客户端）
+                # 开启 REQUIRE_TOKEN_FOR_READ 后不允许未注册 token 读取
+                if REQUIRE_TOKEN_FOR_READ or is_strict:
+                    return _json_error("token 无效，请先通过 /api/auth/token 获取", 401)
+                pass
+            elif is_strict:
+                # 高危端点：不允许"首次自动注册"，必须是已绑定的有效 token
+                return _json_error("需要已绑定的有效 token，请先通过 /api/auth/token 获取", 401)
+            else:
+                # 写操作 + 未注册 token：保持首次自动注册（兼容存量安装），
+                # 注册后即与 user_id 绑定，后续不能再跨用户使用
+                if not target_user_id:
+                    return _json_error("无法从请求中确定用户身份", 401)
+                try:
+                    db.add(UserToken(token=token, user_id=target_user_id, source='client'))
+                    db.commit()
+                    logger.info(
+                        "自动注册客户端自报 token: %s -> %s",
+                        mask_token(token), mask_user_id(target_user_id)
+                    )
+                except Exception:
+                    db.rollback()
+                    # 并发注册：以库中已有绑定为准，继续走绑定校验
+                    existing = db.query(UserToken).filter(UserToken.token == token).first()
+                    if not existing or existing.user_id != target_user_id:
+                        return _json_error("token 与目标用户不匹配", 403)
+        finally:
+            db.close()
+
+        return await call_next(request)
+
+
+# 中间件顺序：Starlette 的 add_middleware 是"后添加的在外层"，
+# 因此 CORS 必须最后添加，才能给认证/HTTPS 产生的 401/403 也带上 CORS 头。
+app.add_middleware(AuthMiddleware)
+app.add_middleware(HTTPSMiddleware)
+
+_cors = build_cors_config()
+logger.info(
+    "CORS 策略: ENV=%s 扩展白名单=%s 额外源=%s regex=%s",
+    ENV, _cors['extension_ids'] or '(未配置)', _cors['allow_origins'] or '(无)',
+    _cors['allow_origin_regex'] or '(无)'
+)
 app.add_middleware(
     CORSMiddleware,
-    allow_origin_regex=r"chrome-extension://.*|http://localhost:\d+|http://127\.0\.0\.1:\d+",
-    allow_origins=[],
+    allow_origins=_cors['allow_origins'],
+    allow_origin_regex=_cors['allow_origin_regex'],
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "DELETE"],
     allow_headers=["*"],
 )
 
-# 不需要认证的路径
-AUTH_SKIP_PATHS = ['/', '/docs', '/openapi.json', '/redoc']
-
-
-class AuthMiddleware(BaseHTTPMiddleware):
-    """写操作 Token 认证中间件"""
-    async def dispatch(self, request: Request, call_next):
-        path = request.url.path
-        # 跳过不需要认证的路径和 OPTIONS 请求
-        if request.method == 'OPTIONS' or path in AUTH_SKIP_PATHS or path.startswith('/docs') or path.startswith('/openapi') or path.startswith('/redoc'):
-            return await call_next(request)
-
-        # GET 请求不强制认证（向后兼容）
-        if request.method == 'GET':
-            return await call_next(request)
-
-        # 写操作需要验证 token
-        token = request.headers.get('X-Auth-Token')
-        if not token:
-            return StreamingResponse(
-                iter([json.dumps({"detail": "缺少认证 token（X-Auth-Token header）"})]),
-                status_code=401,
-                media_type="application/json"
-            )
-
-        # 验证 token 是否已注册，或尝试自动注册
-        db = SessionLocal()
-        token_valid = False
-        try:
-            existing = db.query(UserToken).filter(UserToken.token == token).first()
-            if existing:
-                existing.last_used_at = datetime.utcnow()
-                db.commit()
-                token_valid = True
-            else:
-                # 首次使用：尝试自动注册 token（绑定到 user_id）
-                user_id = None
-                parts = path.strip('/').split('/')
-                # 端点中 user_id 直接在路径中的情况
-                user_id_path_keywords = ('upload', 'ai-analysis', 'export', 'leaderboard',
-                                         'records', 'settings', 'classification-rules')
-                for i, part in enumerate(parts):
-                    if part in user_id_path_keywords and i + 1 < len(parts):
-                        user_id = parts[i + 1]
-                        break
-                    # /api/goals/{user_id} 的 POST/GET 有 user_id
-                    # /api/goals/{goal_id} 的 PUT/DELETE 是 goal_id
-                    if part == 'goals' and i + 1 < len(parts):
-                        # /api/goals/{user_id}/update-progress 有 user_id
-                        if i + 2 < len(parts) and parts[i + 2] == 'update-progress':
-                            user_id = parts[i + 1]
-                            break
-                        # POST /api/goals/{user_id} 有 user_id
-                        if request.method == 'POST':
-                            user_id = parts[i + 1]
-                            break
-                        # PUT/DELETE /api/goals/{goal_id} 需要查库获取 user_id
-                        if request.method in ('PUT', 'DELETE'):
-                            goal_id = parts[i + 1]
-                            try:
-                                goal = db.query(UserGoal).filter(UserGoal.id == int(goal_id)).first()
-                                if goal:
-                                    user_id = goal.user_id
-                            except (ValueError, Exception):
-                                pass
-                            break
-                if not user_id:
-                    body = await request.body()
-                    try:
-                        data = json.loads(body)
-                        user_id = data.get('user_id')
-                    except (json.JSONDecodeError, UnicodeDecodeError):
-                        pass
-                    async def receive():
-                        return {"type": "http.request", "body": body}
-                    request._receive = receive
-
-                if user_id:
-                    try:
-                        new_token = UserToken(token=token, user_id=user_id)
-                        db.add(new_token)
-                        db.commit()
-                        token_valid = True
-                        print(f"注册新 token: {token[:8]}... -> {user_id}")
-                    except Exception:
-                        db.rollback()
-                        # 并发注册时可能因 unique 约束失败，再查一次
-                        existing = db.query(UserToken).filter(UserToken.token == token).first()
-                        if existing:
-                            existing.last_used_at = datetime.utcnow()
-                            db.commit()
-                            token_valid = True
-        finally:
-            db.close()
-
-        if not token_valid:
-            return StreamingResponse(
-                iter([json.dumps({"detail": "无效的认证 token"})]),
-                status_code=401,
-                media_type="application/json"
-            )
-
-        return await call_next(request)
-
-
-app.add_middleware(AuthMiddleware)
-
 
 @app.on_event("startup")
 async def startup_event():
-    """启动时初始化数据库、清理过期数据、启动定时报告调度器"""
+    """启动时校验配置、初始化数据库、清理过期数据、启动定时任务"""
+    validate_config()
     init_db()
     cleanup_expired_data()
     start_report_scheduler()
-    print("BrowseMind 后端服务已启动")
+    logger.info("BrowseMind 后端服务已启动 (ENV=%s, REQUIRE_HTTPS=%s)", ENV, REQUIRE_HTTPS)
 
 
 # 数据保留天数（与前端 dataRetentionDays 默认值对齐）
-DATA_RETENTION_DAYS = int(os.environ.get('DATA_RETENTION_DAYS', '30'))
+DATA_RETENTION_DAYS = _CFG_DATA_RETENTION_DAYS
+
 
 def safe_timestamp_to_datetime(ts_ms):
     """安全地将毫秒时间戳转换为 datetime，防止无效时间戳导致崩溃"""
@@ -185,17 +310,17 @@ def safe_timestamp_to_datetime(ts_ms):
         ts_sec = ts_ms / 1000
         # 限制在合理范围内：2000-01-01 到 2100-01-01
         if ts_sec < 946684800 or ts_sec > 4102444800:
-            return datetime.utcnow()
+            return local_now()
         return datetime.fromtimestamp(ts_sec)
     except (OSError, ValueError, OverflowError):
-        return datetime.utcnow()
+        return local_now()
 
 
 def cleanup_expired_data():
     """清理超过保留期的浏览记录、报告、排行榜条目和过期 token"""
     db = SessionLocal()
     try:
-        cutoff = datetime.utcnow() - timedelta(days=DATA_RETENTION_DAYS)
+        cutoff = local_now() - timedelta(days=DATA_RETENTION_DAYS)
         cutoff_str = cutoff.strftime('%Y-%m-%d')
 
         # 清理旧浏览记录
@@ -219,17 +344,20 @@ def cleanup_expired_data():
         ).delete(synchronize_session=False)
 
         # 清理长期未使用的 token（超过 2 倍保留期）
-        token_cutoff = datetime.utcnow() - timedelta(days=DATA_RETENTION_DAYS * 2)
+        token_cutoff = local_now() - timedelta(days=DATA_RETENTION_DAYS * 2)
         deleted_tokens = db.query(UserToken).filter(
             UserToken.last_used_at < token_cutoff
         ).delete(synchronize_session=False)
 
         db.commit()
         if deleted_records or deleted_reports or deleted_goals or deleted_lb or deleted_tokens:
-            print(f"TTL 清理：记录 {deleted_records}，报告 {deleted_reports}，目标 {deleted_goals}，排行榜 {deleted_lb}，token {deleted_tokens}")
+            logger.info(
+                "TTL 清理：记录 %s，报告 %s，目标 %s，排行榜 %s，token %s",
+                deleted_records, deleted_reports, deleted_goals, deleted_lb, deleted_tokens
+            )
     except Exception as e:
         db.rollback()
-        print(f"TTL 清理失败: {e}")
+        logger.warning("TTL 清理失败: %s", e)
     finally:
         db.close()
 
@@ -239,9 +367,37 @@ async def root():
     """根路径"""
     return {
         "service": "BrowseMind API",
-        "version": "1.0.0",
+        "version": APP_VERSION,
         "status": "running"
     }
+
+
+@app.get("/health")
+async def health_check():
+    """健康检查端点（供部署与监控探针使用）。
+
+    只返回服务与数据库的可用性，不暴露任何用户数据、配置或版本细节。
+    """
+    db_ok = True
+    try:
+        db = SessionLocal()
+        try:
+            db.execute(sa_text("SELECT 1"))
+        finally:
+            db.close()
+    except Exception as e:
+        db_ok = False
+        logger.error("健康检查：数据库不可用: %s", e)
+
+    return JSONResponse(
+        status_code=200 if db_ok else 503,
+        content={
+            "status": "ok" if db_ok else "degraded",
+            "database": "ok" if db_ok else "error",
+            "version": APP_VERSION,
+        }
+    )
+
 
 
 @app.post("/api/upload", response_model=SuccessResponse)
@@ -308,7 +464,7 @@ async def upload_browsing_data(
 
     except Exception as e:
         db.rollback()
-        print(f"上传失败: {e}")
+        logger.error("上传失败: %s", e)
         raise HTTPException(status_code=500, detail="上传失败，请稍后重试")
 
 
@@ -324,7 +480,7 @@ async def get_user_records(
     - user_id: 用户ID
     - days: 获取最近N天的数据（默认7天）
     """
-    start_date = datetime.now() - timedelta(days=days)
+    start_date = local_now() - timedelta(days=days)
 
     records = db.query(BrowsingRecord).filter(
         BrowsingRecord.user_id == user_id,
@@ -357,7 +513,7 @@ async def get_analysis(
     - user_id: 用户ID
     - days: 分析最近N天的数据（默认7天）
     """
-    start_date = datetime.now() - timedelta(days=days)
+    start_date = local_now() - timedelta(days=days)
 
     # 获取记录
     records = db.query(BrowsingRecord).filter(
@@ -441,7 +597,7 @@ async def compare_periods(
     db: Session = Depends(get_db)
 ):
     """对比两个时间段的浏览数据"""
-    now = datetime.now()
+    now = local_now()
     # Period 1: 最近 period1 天
     p1_start = now - timedelta(days=period1)
     # Period 2: period1 天前到 period1+period2 天前
@@ -530,7 +686,7 @@ async def delete_user_records(
     query = db.query(BrowsingRecord).filter(BrowsingRecord.user_id == user_id)
 
     if days > 0:
-        cutoff_date = datetime.now() - timedelta(days=days)
+        cutoff_date = local_now() - timedelta(days=days)
         query = query.filter(BrowsingRecord.visit_time < cutoff_date)
     elif days == 0:
         raise HTTPException(status_code=400, detail="days 参数必须大于0，传-1以删除全部记录")
@@ -556,14 +712,14 @@ async def get_user_stats(
     - user_id: 用户ID
     """
     # 今日统计
-    today = datetime.now().date().isoformat()
+    today = local_now().date().isoformat()
     today_records = db.query(BrowsingRecord).filter(
         BrowsingRecord.user_id == user_id,
         BrowsingRecord.date == today
     ).all()
 
     # 7天统计
-    seven_days_ago = datetime.now() - timedelta(days=7)
+    seven_days_ago = local_now() - timedelta(days=7)
     week_records = db.query(BrowsingRecord).filter(
         BrowsingRecord.user_id == user_id,
         BrowsingRecord.visit_time >= seven_days_ago
@@ -614,7 +770,7 @@ async def get_ai_analysis(
         )
 
     # 获取分析数据
-    start_date = datetime.now() - timedelta(days=days)
+    start_date = local_now() - timedelta(days=days)
     records = db.query(BrowsingRecord).filter(
         BrowsingRecord.user_id == user_id,
         BrowsingRecord.visit_time >= start_date
@@ -676,8 +832,7 @@ async def get_ai_analysis(
 
     # 调用 AI 分析
     try:
-        provider = os.getenv("AI_PROVIDER", "deepseek")
-        analyzer = AIAnalyzer(api_key=api_key, provider=provider)
+        analyzer = AIAnalyzer(api_key=api_key)
 
         result = analyzer.analyze_browsing_behavior(
             category_stats=category_stats,
@@ -689,7 +844,7 @@ async def get_ai_analysis(
         # 保存分析报告到数据库
         report = AnalysisReport(
             user_id=user_id,
-            report_date=datetime.now().date().isoformat(),
+            report_date=local_now().date().isoformat(),
             report_type=f'ai_{days}d',
             total_visits=len(records),
             total_duration=total_duration,
@@ -713,7 +868,7 @@ async def get_ai_analysis(
         )
 
     except Exception as e:
-        print(f"AI 分析失败: {e}")
+        logger.error("AI 分析失败 (%s): %s", mask_user_id(user_id), e)
         raise HTTPException(status_code=500, detail="AI 分析失败，请稍后重试")
 
 
@@ -753,7 +908,7 @@ async def get_advanced_analysis(
     - days: 分析最近N天的数据（默认7天）
     - blackhole_threshold: 时间黑洞阈值（分钟，默认30）
     """
-    start_date = datetime.now() - timedelta(days=days)
+    start_date = local_now() - timedelta(days=days)
 
     # 获取记录
     records = db.query(BrowsingRecord).filter(
@@ -880,7 +1035,7 @@ async def update_goal(
     if goal_update.notified is not None:
         goal.notified = goal_update.notified
 
-    goal.updated_at = datetime.utcnow()
+    goal.updated_at = local_now()
 
     db.commit()
     db.refresh(goal)
@@ -959,7 +1114,7 @@ async def update_goals_progress(
         old_progress = goal.current_progress
         new_progress = category_durations.get(goal.category, 0)
         goal.current_progress = new_progress
-        goal.updated_at = datetime.utcnow()
+        goal.updated_at = local_now()
 
         # 检查是否需要通知
         if not goal.notified:
@@ -1022,7 +1177,7 @@ def update_settings(request: Request, user_id: str, body: dict, db: Session = De
     settings = db.query(UserSettings).filter(UserSettings.user_id == user_id).first()
     if settings:
         settings.settings_json = body_str
-        settings.updated_at = datetime.utcnow()
+        settings.updated_at = local_now()
     else:
         settings = UserSettings(user_id=user_id, settings_json=body_str)
         db.add(settings)
@@ -1052,7 +1207,7 @@ def update_classification_rules(request: Request, user_id: str, body: dict, db: 
     rules = db.query(UserClassificationRule).filter(UserClassificationRule.user_id == user_id).first()
     if rules:
         rules.rules_json = body_str
-        rules.updated_at = datetime.utcnow()
+        rules.updated_at = local_now()
     else:
         rules = UserClassificationRule(user_id=user_id, rules_json=body_str)
         db.add(rules)
@@ -1081,7 +1236,7 @@ def update_rules(request: Request, user_id: str, body: RuleSyncRequest, db: Sess
     rule = db.query(UserRule).filter(UserRule.user_id == user_id).first()
     if rule:
         rule.rules_json = body.rules
-        rule.updated_at = datetime.utcnow()
+        rule.updated_at = local_now()
     else:
         rule = UserRule(user_id=user_id, rules_json=body.rules)
         db.add(rule)
@@ -1101,7 +1256,7 @@ def export_user_data(
     """导出用户全部数据（JSON 或 CSV）"""
     query = db.query(BrowsingRecord).filter(BrowsingRecord.user_id == user_id)
     if days > 0:
-        cutoff = (datetime.now() - timedelta(days=days)).strftime('%Y-%m-%d')
+        cutoff = (local_now() - timedelta(days=days)).strftime('%Y-%m-%d')
         query = query.filter(BrowsingRecord.date >= cutoff)
     records = query.order_by(BrowsingRecord.visit_time.desc()).all()
 
@@ -1116,25 +1271,63 @@ def export_user_data(
                 r.duration or 0, r.date or ""
         ])
         output.seek(0)
-        filename = f"browsemind_{user_id}_{datetime.utcnow().strftime('%Y%m%d')}.csv"
+        filename = f"browsemind_{user_id}_{local_now().strftime('%Y%m%d')}.csv"
         return StreamingResponse(
             iter([output.getvalue()]),
             media_type="text/csv",
             headers={"Content-Disposition": f'attachment; filename="{filename}"'}
         )
 
-    # JSON 全量导出
+    # JSON 全量导出（覆盖该用户的全部数据类型）
     reports = db.query(AnalysisReport).filter(AnalysisReport.user_id == user_id).all()
     goals = db.query(UserGoal).filter(UserGoal.user_id == user_id).all()
+    settings_row = db.query(UserSettings).filter(UserSettings.user_id == user_id).first()
+    cls_rules_row = db.query(UserClassificationRule).filter(
+        UserClassificationRule.user_id == user_id
+    ).first()
+    rules_row = db.query(UserRule).filter(UserRule.user_id == user_id).first()
+    lb_entries = db.query(LeaderboardEntry).filter(
+        LeaderboardEntry.user_id == user_id
+    ).order_by(LeaderboardEntry.week_start.desc()).all()
+
+    def _load_json(raw, default):
+        if not raw:
+            return default
+        try:
+            return json.loads(raw)
+        except (json.JSONDecodeError, TypeError):
+            return default
 
     data = {
-        "exported_at": datetime.utcnow().isoformat(),
+        "exported_at": local_now().isoformat(),
         "user_id": user_id,
+        "schema_version": 2,
         "records": [r.to_dict() for r in records],
         "reports": [r.to_dict() for r in reports],
         "goals": [g.to_dict() for g in goals],
+        "settings": _load_json(settings_row.settings_json if settings_row else None, {}),
+        "classification_rules": _load_json(cls_rules_row.rules_json if cls_rules_row else None, {}),
+        "rules": _load_json(rules_row.rules_json if rules_row else None, []),
+        "leaderboard": [
+            {
+                "week_start": e.week_start,
+                "display_name": e.display_name,
+                "learning_duration": e.learning_duration,
+                "focus_duration": e.focus_duration,
+                "focus_sessions": e.focus_sessions,
+                "total_duration": e.total_duration,
+                "updated_at": e.updated_at.isoformat() if e.updated_at else None,
+            }
+            for e in lb_entries
+        ],
+        "counts": {
+            "records": len(records),
+            "reports": len(reports),
+            "goals": len(goals),
+            "leaderboard": len(lb_entries),
+        },
     }
-    filename = f"browsemind_{user_id}_{datetime.utcnow().strftime('%Y%m%d')}.json"
+    filename = f"browsemind_{user_id}_{local_now().strftime('%Y%m%d')}.json"
     return StreamingResponse(
         iter([json.dumps(data, ensure_ascii=False, indent=2)]),
         media_type="application/json",
@@ -1148,7 +1341,7 @@ def _get_active_user_ids(days=7):
     """获取最近 N 天有数据的用户 ID 列表"""
     db = SessionLocal()
     try:
-        cutoff = datetime.utcnow() - timedelta(days=days)
+        cutoff = local_now() - timedelta(days=days)
         rows = db.query(BrowsingRecord.user_id).filter(
             BrowsingRecord.visit_time >= cutoff
         ).distinct().all()
@@ -1162,7 +1355,7 @@ def _generate_periodic_report(user_id, days, report_type):
     db = SessionLocal()
     try:
         # 检查是否已有该周期的报告（避免重复生成）
-        today = datetime.utcnow().date().isoformat()
+        today = local_now().date().isoformat()
         existing = db.query(AnalysisReport).filter(
             AnalysisReport.user_id == user_id,
             AnalysisReport.report_type == report_type,
@@ -1175,7 +1368,7 @@ def _generate_periodic_report(user_id, days, report_type):
         if not api_key:
             return
 
-        start_date = datetime.utcnow() - timedelta(days=days)
+        start_date = local_now() - timedelta(days=days)
         records = db.query(BrowsingRecord).filter(
             BrowsingRecord.user_id == user_id,
             BrowsingRecord.visit_time >= start_date
@@ -1216,8 +1409,7 @@ def _generate_periodic_report(user_id, days, report_type):
                 domain_stats[record.domain]['total_duration'] += record.duration
         top_domains = sorted(domain_stats.values(), key=lambda x: x['total_duration'], reverse=True)[:10]
 
-        provider = os.getenv("AI_PROVIDER", "deepseek")
-        analyzer = AIAnalyzer(api_key=api_key, provider=provider)
+        analyzer = AIAnalyzer(api_key=api_key)
         result = analyzer.analyze_browsing_behavior(
             category_stats=category_stats,
             total_duration=total_duration,
@@ -1240,10 +1432,10 @@ def _generate_periodic_report(user_id, days, report_type):
         )
         db.add(report)
         db.commit()
-        print(f"自动生成 {report_type} 报告: {user_id}")
+        logger.info("自动生成 %s 报告: %s", report_type, mask_user_id(user_id))
     except Exception as e:
         db.rollback()
-        print(f"自动生成报告失败 ({user_id}, {report_type}): {e}")
+        logger.warning("自动生成报告失败 (%s, %s): %s", mask_user_id(user_id), report_type, e)
     finally:
         db.close()
 
@@ -1253,7 +1445,7 @@ def _weekly_report_job():
     user_ids = _get_active_user_ids(days=7)
     for uid in user_ids:
         _generate_periodic_report(uid, 7, 'ai_weekly')
-    print(f"周报生成完成: {len(user_ids)} 个用户")
+    logger.info("周报生成完成: %s 个用户", len(user_ids))
 
 
 def _monthly_report_job():
@@ -1261,7 +1453,15 @@ def _monthly_report_job():
     user_ids = _get_active_user_ids(days=30)
     for uid in user_ids:
         _generate_periodic_report(uid, 30, 'ai_monthly')
-    print(f"月报生成完成: {len(user_ids)} 个用户")
+    logger.info("月报生成完成: %s 个用户", len(user_ids))
+
+
+def _daily_cleanup_job():
+    """每日滚动清理过期数据（服务长期运行时不会只在启动那一刻清理一次）"""
+    try:
+        cleanup_expired_data()
+    except Exception as e:
+        logger.warning("定时 TTL 清理失败: %s", e)
 
 
 _report_scheduler = None
@@ -1279,10 +1479,12 @@ def start_report_scheduler():
         _report_scheduler.add_job(_weekly_report_job, CronTrigger(day_of_week='mon', hour=9, minute=0))
         # 每月 1 日早上 9 点生成月报
         _report_scheduler.add_job(_monthly_report_job, CronTrigger(day=1, hour=9, minute=0))
+        # 每日凌晨 3 点滚动清理过期数据（数据保留策略持续生效）
+        _report_scheduler.add_job(_daily_cleanup_job, CronTrigger(hour=3, minute=0))
         _report_scheduler.start()
-        print("报告调度器已启动（周报: 周一 9:00, 月报: 每月 1 日 9:00）")
+        logger.info("报告调度器已启动（周报: 周一 9:00, 月报: 每月 1 日 9:00, TTL 清理: 每日 3:00）")
     except Exception as e:
-        print(f"调度器启动失败（不影响主服务）: {e}")
+        logger.warning("调度器启动失败（不影响主服务）: %s", e)
 
 
 @app.on_event("shutdown")
@@ -1308,7 +1510,7 @@ def opt_in_leaderboard(
     display_name = str((body or {}).get('display_name') or '匿名用户')[:50]
 
     # 计算本周一
-    today = datetime.utcnow().date()
+    today = local_now().date()
     monday = today - timedelta(days=today.weekday())
     week_start = monday.isoformat()
 
@@ -1347,7 +1549,7 @@ def opt_in_leaderboard(
         entry.focus_duration = focus_duration
         entry.focus_sessions = focus_sessions
         entry.total_duration = total_duration
-        entry.updated_at = datetime.utcnow()
+        entry.updated_at = local_now()
     else:
         entry = LeaderboardEntry(
             user_id=user_id,
@@ -1375,7 +1577,7 @@ def opt_in_leaderboard(
             entry.focus_duration = focus_duration
             entry.focus_sessions = focus_sessions
             entry.total_duration = total_duration
-            entry.updated_at = datetime.utcnow()
+            entry.updated_at = local_now()
             db.commit()
         else:
             raise
@@ -1391,7 +1593,7 @@ def opt_out_leaderboard(
     """退出排行榜（默认仅退出本周）"""
     query = db.query(LeaderboardEntry).filter(LeaderboardEntry.user_id == user_id)
     if not all_weeks:
-        today = datetime.utcnow().date()
+        today = local_now().date()
         monday = today - timedelta(days=today.weekday())
         query = query.filter(LeaderboardEntry.week_start == monday.isoformat())
     deleted = query.delete()
@@ -1413,7 +1615,7 @@ def get_leaderboard(
     if week:
         week_start = week
     else:
-        today = datetime.utcnow().date()
+        today = local_now().date()
         monday = today - timedelta(days=today.weekday())
         week_start = monday.isoformat()
 
@@ -1438,6 +1640,99 @@ def get_leaderboard(
         "entries": result,
         "total": len(result)
     }
+
+
+# ==================== 认证：服务端签发 / 吊销 token ====================
+
+@app.post("/api/auth/token")
+@limiter.limit("10/minute")
+def issue_token(
+    request: Request,
+    body: dict = None,
+    db: Session = Depends(get_db)
+):
+    """服务端签发高熵 token。
+
+    请求体：{"user_id": "<用户标识>"}
+
+    行为：
+    - 未携带 token：直接签发一个绑定到 user_id 的新 token（首次接入场景）
+    - 携带有效 token：仅允许为该 token 已绑定的 user_id 签发（用于 token 轮换）
+
+    返回：{"token": "...", "user_id": "...", "issued_at": "..."}
+    客户端需把 token 放到后续所有请求的 X-Auth-Token header。
+
+    注意：这是对现有"客户端自报 token + 服务端自动注册"路径的增强，
+    老客户端不调用本端点仍可继续工作。
+    """
+    user_id = str((body or {}).get('user_id') or '').strip()
+    if not user_id:
+        raise HTTPException(status_code=400, detail="缺少 user_id")
+    if len(user_id) > 100:
+        raise HTTPException(status_code=400, detail="user_id 过长（最大 100 字符）")
+
+    current = request.headers.get('X-Auth-Token')
+    if current:
+        row = db.query(UserToken).filter(UserToken.token == current).first()
+        if not row or row.revoked:
+            raise HTTPException(status_code=401, detail="当前 token 无效或已吊销")
+        if row.user_id != user_id:
+            raise HTTPException(status_code=403, detail="token 与目标用户不匹配")
+
+    # secrets.token_urlsafe(32) -> 43 字符，约 256 bit 熵
+    new_token = secrets.token_urlsafe(32)
+    while db.query(UserToken).filter(UserToken.token == new_token).first():
+        new_token = secrets.token_urlsafe(32)
+
+    row = UserToken(token=new_token, user_id=user_id, source='server')
+    db.add(row)
+    db.commit()
+
+    logger.info("签发服务端 token: %s -> %s", mask_token(new_token), mask_user_id(user_id))
+    return {
+        "token": new_token,
+        "user_id": user_id,
+        "issued_at": (row.created_at or local_now()).isoformat(),
+        "source": "server",
+    }
+
+
+@app.post("/api/auth/revoke")
+def revoke_token(
+    request: Request,
+    body: dict = None,
+    db: Session = Depends(get_db)
+):
+    """吊销 token。
+
+    请求体：{"token": "<要吊销的 token，可省略>"}
+    - 省略 token：吊销当前请求头里的 token
+    - 指定 token：只能吊销与当前 token 绑定同一 user_id 的 token
+
+    吊销后该 token 立即失效（中间件返回 401）。
+    """
+    current = request.headers.get('X-Auth-Token')
+    if not current:
+        raise HTTPException(status_code=401, detail="缺少认证 token（X-Auth-Token header）")
+
+    cur_row = db.query(UserToken).filter(UserToken.token == current).first()
+    if not cur_row or cur_row.revoked:
+        raise HTTPException(status_code=401, detail="当前 token 无效或已吊销")
+
+    target = str((body or {}).get('token') or current)
+    rows = db.query(UserToken).filter(
+        UserToken.token == target,
+        UserToken.user_id == cur_row.user_id,
+    ).all()
+    if not rows:
+        raise HTTPException(status_code=404, detail="目标 token 不存在或不属于当前用户")
+
+    for r in rows:
+        r.revoked = 1
+    db.commit()
+
+    logger.info("吊销 token: %s（用户 %s）", mask_token(target), mask_user_id(cur_row.user_id))
+    return {"success": True, "revoked": len(rows), "message": "token 已吊销"}
 
 
 if __name__ == "__main__":
