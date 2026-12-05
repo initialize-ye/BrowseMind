@@ -1,41 +1,44 @@
 """
 BrowseMind AI 分析模块
-支持 OpenAI 和 DeepSeek API
+仅支持 DeepSeek API（通过 OpenAI 兼容协议接入）
 """
 
 import os
 from typing import List, Dict
 import json
 
+from config import logger
+
+# DeepSeek 官方 API 地址（OpenAI 兼容协议）
+DEEPSEEK_BASE_URL = "https://api.deepseek.com/v1"
+# 默认模型：deepseek-v4-flash（DeepSeek-V4 系列的性价比档）。
+# 注意：旧的 deepseek-chat / deepseek-reasoner 已于 2026-07-24 停用，不要再用作默认值。
+# 可用 AI_MODEL 覆盖为 deepseek-v4-pro（更强，适合复杂推理）或 deepseek-reasoner（已废弃）。
+DEEPSEEK_DEFAULT_MODEL = "deepseek-v4-flash"
+# 当前有效的模型名（用于配置校验告警）
+DEEPSEEK_VALID_MODELS = ("deepseek-v4-flash", "deepseek-v4-pro")
+
 
 class AIAnalyzer:
-    """AI 分析器"""
+    """AI 分析器（DeepSeek）"""
 
-    def __init__(self, api_key: str = None, provider: str = "deepseek", model: str = None):
+    def __init__(self, api_key: str = None, model: str = None):
         """
         初始化 AI 分析器
 
         Args:
-            api_key: API 密钥
-            provider: AI 提供商 (openai, deepseek)
-            model: 模型名称（可选，默认使用推荐模型）
+            api_key: DeepSeek API 密钥（默认取环境变量 AI_API_KEY）
+            model: 模型名称（可选，默认 deepseek-chat，可用 AI_MODEL 覆盖）
         """
         self.api_key = api_key or os.getenv("AI_API_KEY")
-        self.provider = provider.lower()
 
-        if self.provider == "openai":
-            from openai import OpenAI
-            self.client = OpenAI(api_key=self.api_key)
-            self.model = model or os.getenv("AI_MODEL", "gpt-4o-mini")
-        elif self.provider == "deepseek":
-            from openai import OpenAI
-            self.client = OpenAI(
-                api_key=self.api_key,
-                base_url="https://api.deepseek.com/v1"
-            )
-            self.model = model or os.getenv("AI_MODEL", "deepseek-chat")
-        else:
-            raise ValueError(f"不支持的 AI 提供商: {provider}")
+        # DeepSeek 使用 OpenAI 兼容协议，因此复用 openai SDK 作为传输层
+        from openai import OpenAI
+        self.client = OpenAI(
+            api_key=self.api_key,
+            base_url=DEEPSEEK_BASE_URL
+        )
+        self.model = model or os.getenv("AI_MODEL") or DEEPSEEK_DEFAULT_MODEL
 
     def analyze_browsing_behavior(
         self,
@@ -86,7 +89,7 @@ class AIAnalyzer:
             return result
 
         except Exception as e:
-            print(f"AI 分析失败: {e}")
+            logger.error("AI 分析失败: %s", e)
             return self._get_fallback_analysis(category_stats, total_duration)
 
     def _build_analysis_prompt(
@@ -284,7 +287,7 @@ if __name__ == "__main__":
     ]
 
     # 使用备用分析测试
-    analyzer = AIAnalyzer(api_key="test", provider="deepseek")
+    analyzer = AIAnalyzer(api_key="test")
     result = analyzer._get_fallback_analysis(test_category_stats, 20200)
 
     print("分析结果:")
