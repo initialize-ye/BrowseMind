@@ -28,7 +28,7 @@ python main.py
 cd backend
 python -m pytest test_unit.py -q --timeout=30 -n 4
 ```
-当前基线：135 passed。测试和构建由 `.github/workflows/ci.yml` 执行；后端部署前必须通过 `backend-tests`。
+当前基线：136 passed。测试和构建由 `.github/workflows/ci.yml` 执行；后端部署前必须通过 `backend-tests`。
 
 ### AI 配置
 ```bash
@@ -40,7 +40,8 @@ cp .env.example .env
 ### 部署
 - 后端通过 GitHub Actions 在 `.github/workflows/deploy.yml` 中部署。
 - 工作流仅在 `backend/**` 发生变化时自动触发，也支持手动触发。
-- 部署流程会 SSH 到 Ubuntu 服务器，拉取 `main`，确保 `backend/venv` 存在，强制重装 `requirements.txt`，在存在 `systemd` 服务时重启 `browsemind`，最后对 `8000` 端口执行健康检查。
+- 当前线上目录是 `/home/ubuntu/BrowseMind`。部署任务先跑 `backend-tests`；通过后由 CI 生成 git bundle 并 SCP 到服务器 `/tmp`，SSH 端备份 SQLite、`git fetch` 该发布包、`reset --hard`、安装 `requirements.txt`、systemd 重启并做 `/health` 检查。服务器访问 GitHub 可能超时，所以部署不依赖服务器直连 GitHub。
+- 数据库变更需考虑向后兼容；浏览记录按 `(user_id, url, visit_time)` 唯一。
 
 ## 高层架构
 

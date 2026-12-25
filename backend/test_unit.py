@@ -216,6 +216,26 @@ class TestUpload:
             if r["url"] == sample_records[0]["url"]:
                 assert r["duration"] >= 100
 
+    def test_upload_same_batch_duplicates_are_collapsed(self, client, auth_headers, test_user_id, sample_records):
+        """同一批次的完全重复记录只应落一行，并保留最大停留时间。"""
+        template = sample_records[0]
+        records = [
+            {**template, "duration": 100},
+            {**template, "duration": 300},
+            {**template, "duration": 200},
+        ]
+        resp = client.post(
+            "/api/upload",
+            json={"user_id": test_user_id, "records": records},
+            headers=auth_headers,
+        )
+        assert resp.status_code == 200
+        assert resp.json()["data"]["saved_count"] == 1
+        assert resp.json()["data"]["total_count"] == 3
+        rows = client.get(f"/api/records/{test_user_id}").json()
+        assert len(rows) == 1
+        assert rows[0]["duration"] == 300
+
     def test_upload_empty_records(self, client, auth_headers, test_user_id):
         resp = client.post("/api/upload", json={"user_id": test_user_id, "records": []}, headers=auth_headers)
         assert resp.status_code == 200

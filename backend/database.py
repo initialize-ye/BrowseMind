@@ -32,7 +32,7 @@ class BrowsingRecord(Base):
     __table_args__ = (
         Index('ix_browsing_records_user_time', 'user_id', 'visit_time'),
         Index('ix_browsing_records_user_date', 'user_id', 'date'),
-        Index('ix_browsing_records_user_url_time', 'user_id', 'url', 'visit_time'),
+        Index('ix_browsing_records_user_url_time', 'user_id', 'url', 'visit_time', unique=True),
     )
 
     id = Column(Integer, primary_key=True, autoincrement=True)
@@ -279,6 +279,47 @@ def init_db():
             except Exception as e:
                 conn.rollback()
                 logger.warning("索引迁移警告 (%s): %s", name, e)
+
+        # 旧库去重并把 (user_id, url, visit_time) 升级为唯一索引：
+        # 防止同一用户重复上传或遗留数据再次产生同一访问的副本。
+        try:
+            merged = conn.execute(text("""
+                UPDATE browsing_records
+                SET duration = (
+                    SELECT MAX(b2.duration) FROM browsing_records b2
+                    WHERE b2.user_id = browsing_records.user_id
+                      AND b2.url = browsing_records.url
+                      AND b2.visit_time = browsing_records.visit_time
+                )
+                WHERE id IN (
+                    SELECT MIN(id) FROM browsing_records
+                    GROUP BY user_id, url, visit_time
+                    HAVING COUNT(*) > 1
+                )
+            """))
+            if merged.rowcount and merged.rowcount > 0:
+                logger.info("迁移：合并 %s 组重复记录的停留时长", merged.rowcount)
+            removed = conn.execute(text("""
+                DELETE FROM browsing_records
+                WHERE id NOT IN (
+                    SELECT MIN(id) FROM browsing_records
+                    GROUP BY user_id, url, visit_time
+                )
+            """))
+            if removed.rowcount and removed.rowcount > 0:
+                logger.info("迁移：清理 %s 条重复浏览记录", removed.rowcount)
+            index_rows = conn.exec_driver_sql("PRAGMA index_list('browsing_records')").fetchall()
+            idx = next((r for r in index_rows if len(r) > 2 and r[1] == 'ix_browsing_records_user_url_time'), None)
+            if idx is None or idx[2] != 1:
+                conn.execute(text("DROP INDEX IF EXISTS ix_browsing_records_user_url_time"))
+                conn.execute(text(
+                    "CREATE UNIQUE INDEX ix_browsing_records_user_url_time "
+                    "ON browsing_records (user_id, url, visit_time)"
+                ))
+            conn.commit()
+        except Exception as e:
+            conn.rollback()
+            logger.warning("唯一索引迁移警告: %s", e)
 
     logger.info("数据库初始化完成")
 

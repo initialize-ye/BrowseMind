@@ -691,7 +691,7 @@ sudo systemctl restart browsemind
 cd backend
 python -m pip install -r requirements-dev.txt
 python -m pytest test_unit.py -q --timeout=30 -n 4
-# 期望：135 passed
+# 期望：136 passed
 ```
 
 > ⚠️ 不要升级 `httpx` / `openai`（`requirements.txt` 已锁定版本），会破坏测试。

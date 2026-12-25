@@ -423,15 +423,23 @@ async def upload_browsing_data(
 
     try:
         saved_count = 0
+        # SessionLocal 使用 autoflush=False：查询看不到同一请求中尚未提交的新记录。
+        # 维护待写入索引，保证同一批次里的完全重复项也只落一行。
+        pending_by_key = {}
 
         for record_data in batch.records:
             # 检查是否已存在（避免重复，用 url + visit_time 去重）
             visit_dt = safe_timestamp_to_datetime(record_data.visit_time)
-            existing = db.query(BrowsingRecord).filter(
-                BrowsingRecord.user_id == batch.user_id,
-                BrowsingRecord.url == record_data.url,
-                BrowsingRecord.visit_time == visit_dt
-            ).first()
+            key = (record_data.url, visit_dt)
+            existing = pending_by_key.get(key)
+            if existing is None:
+                existing = db.query(BrowsingRecord).filter(
+                    BrowsingRecord.user_id == batch.user_id,
+                    BrowsingRecord.url == record_data.url,
+                    BrowsingRecord.visit_time == visit_dt
+                ).first()
+            if existing is not None:
+                pending_by_key[key] = existing
 
             if existing:
                 # 更新停留时间（取最大值，因为同一次访问不应出现更短的记录）
@@ -460,6 +468,7 @@ async def upload_browsing_data(
             )
 
             db.add(record)
+            pending_by_key[key] = record
             saved_count += 1
 
         db.commit()

@@ -474,7 +474,7 @@ cd backend
 python -m pytest test_unit.py -q --timeout=30 -n 4
 ```
 
-当前基线：后端 135 passed、前端 104 passed。`.github/workflows/ci.yml` 会在推送和 PR 上执行前后端测试与构建；
+当前基线：后端 136 passed、前端 104 passed。`.github/workflows/ci.yml` 会在推送和 PR 上执行前后端测试与构建；
 后端部署工作流会先等待 `backend-tests` 通过。运维部署、排障和备份恢复请见 [backend/OPERATIONS.md](backend/OPERATIONS.md)。
 
 ### 关键文件
