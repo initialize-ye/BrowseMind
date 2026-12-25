@@ -56,20 +56,19 @@ jobs:
 
           # 进入项目目录
           echo "📁 进入项目目录..."
-          cd /var/www/browsemind || { echo "❌ 项目目录不存在"; exit 1; }
+          cd /home/ubuntu/BrowseMind || { echo "❌ 项目目录不存在"; exit 1; }
 
           # 保护数据库文件（git reset 后不会被清理，但做显式备份以防万一）
           echo "💾 备份数据库..."
-          DB_PATH="/var/www/browsemind/backend/browsemind.db"
+          DB_PATH="/home/ubuntu/BrowseMind/backend/browsemind.db"
           DB_BACKUP="/tmp/browsemind_backup_$(date +%Y%m%d_%H%M%S).db"
           if [ -f "$DB_PATH" ]; then
-            cp "$DB_PATH" "$DB_BACKUP" || { echo "❌ 数据库备份失败"; exit 1; }
+            python3 -c "import sqlite3,sys; s=sqlite3.connect('$DB_PATH'); d=sqlite3.connect('$DB_BACKUP'); d.backup(s); r=d.execute('PRAGMA integrity_check').fetchone()[0]; d.close(); s.close(); print('备份校验:', r); sys.exit(0 if r == 'ok' else 1)" || { echo "❌ 数据库在线备份失败"; exit 1; }
             echo "   数据库已备份到 $DB_BACKUP ($(du -h "$DB_PATH" | cut -f1))"
           fi
 
           # 清理旧备份目录（保留最近 3 个）
           echo "🧹 清理旧备份..."
-          ls -dt /var/www/browsemind/backend_backup_* 2>/dev/null | tail -n +4 | xargs rm -rf 2>/dev/null || true
           ls -t /tmp/browsemind_backup_*.db 2>/dev/null | tail -n +4 | xargs rm -f 2>/dev/null || true
 
           # 拉取最新代码
@@ -141,13 +140,13 @@ jobs:
             pkill -f "python.*main.py" || true
             sleep 1
             # 后台启动服务
-            nohup python main.py > /var/log/browsemind.log 2>&1 &
+            nohup python main.py > /home/ubuntu/browsemind.log 2>&1 &
             sleep 3
             if pgrep -f "python.*main.py" > /dev/null; then
               echo "   ✅ 服务已启动，PID: $(pgrep -f 'python.*main.py')"
             else
               echo "   ❌ 服务启动失败"
-              tail -n 20 /var/log/browsemind.log 2>/dev/null || echo "无日志文件"
+              tail -n 20 /home/ubuntu/browsemind.log 2>/dev/null || echo "无日志文件"
               exit 1
             fi
           fi
@@ -187,7 +186,7 @@ jobs:
           echo "❌ 部署失败！查看最近日志："
           echo ""
           echo "=== Git 状态 ==="
-          cd /var/www/browsemind
+          cd /home/ubuntu/BrowseMind
           git status
           echo ""
           echo "=== 最近的 Git 日志 ==="
@@ -197,7 +196,7 @@ jobs:
           python3 --version
           echo ""
           echo "=== 后端虚拟环境依赖版本 ==="
-          cd /var/www/browsemind/backend
+          cd /home/ubuntu/BrowseMind/backend
           if [ -f "venv/bin/activate" ]; then
             source venv/bin/activate
             which python
@@ -208,7 +207,7 @@ jobs:
           fi
           echo ""
           echo "=== 虚拟环境状态 ==="
-          ls -la backend/venv 2>/dev/null || echo "虚拟环境不存在"
+          ls -la venv 2>/dev/null || echo "虚拟环境不存在"
           echo ""
           echo "=== systemd 服务状态 ==="
           sudo systemctl status browsemind --no-pager -l 2>/dev/null || echo "服务不存在"

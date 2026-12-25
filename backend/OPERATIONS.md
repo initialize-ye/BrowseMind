@@ -3,6 +3,9 @@
 > 面向**一个人维护**的个人自用项目。不上架、不考虑高并发，目标是：
 > **能轻松部署、能一键启动、能自己诊断、能自动恢复。**
 
+> 📁 当前线上部署目录是 `/home/ubuntu/BrowseMind/backend`，由 `browsemind.service`
+> 以 `ubuntu` 用户运行；下文示例里的 `/var/www/browsemind` 请按实际路径替换。
+
 ---
 
 ## 目录
