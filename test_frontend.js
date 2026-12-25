@@ -74,8 +74,9 @@ const dsExports = loadModule('dataSync.js', {
   fetch: () => Promise.resolve({ ok: true, json: () => Promise.resolve({}) }),
   module: { exports: {} },
   crypto: { randomUUID: () => 'test-uuid' },
+  WebsiteClassifier: dpExports.WebsiteClassifier,
   _toLocalDate: function(ts) { const d = new Date(ts); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; }
-}, '{ compressRecords, decompressRecords, formatDuration, validateBrowsingData, getPreferences, normalizeApiBaseUrl, isInsecureApiBaseUrl, DEFAULT_API_BASE_URL, buildDiagnosis, classifyHttpStatus, classifyFetchError, classifyErrorMessage, diagnoseConnection, formatDiagnosisText, renderDiagnosisHtml, describeSyncFailure, computeBackoffDelay, recordAutoSyncFailure, clearAutoSyncFailure, shouldAutoSyncNow, AUTO_SYNC_BACKOFF_BASE_MS, AUTO_SYNC_BACKOFF_MAX_MS, DIAGNOSIS_TIMEOUT_MS }');
+}, '{ DataSync, compressRecords, decompressRecords, formatDuration, validateBrowsingData, getPreferences, normalizeApiBaseUrl, isInsecureApiBaseUrl, DEFAULT_API_BASE_URL, buildDiagnosis, classifyHttpStatus, classifyFetchError, classifyErrorMessage, diagnoseConnection, formatDiagnosisText, renderDiagnosisHtml, describeSyncFailure, computeBackoffDelay, recordAutoSyncFailure, clearAutoSyncFailure, shouldAutoSyncNow, AUTO_SYNC_BACKOFF_BASE_MS, AUTO_SYNC_BACKOFF_MAX_MS, DIAGNOSIS_TIMEOUT_MS }');
 
 // 本地日期工具（与 dataProcessor.js / dataSync.js 保持一致）
 function _toLocalDate(ts) {
@@ -1244,6 +1245,34 @@ asyncTest('background: 空数据只告警不自动恢复', async () => {
   assertEqual(check.action, 'empty_with_backup', '空数据应只标记待恢复');
   assertEqual(local._data.browsingData.length, 0, '不应擅自写回数据');
   assertEqual(local._data.dataHealth.restoreAvailable, true, '应标记可恢复');
+});
+
+asyncTest('DataSync.syncLocalData() 正常构建域名与分类', async () => {
+  const previousData = chrome.storage.local._data;
+  const originalUpload = dsExports.DataSync.prototype.uploadData;
+  const originalPull = dsExports.DataSync.prototype.pullFromServer;
+  let uploaded = null;
+  dsExports.DataSync.prototype.uploadData = async function(records) {
+    uploaded = records;
+    return { success: true, message: 'ok' };
+  };
+  dsExports.DataSync.prototype.pullFromServer = async function() {};
+  try {
+    chrome.storage.local._data = {
+      browsingData: [{ url: 'https://www.github.com/owner/repo', title: 'Repo', visitTime: Date.now(), duration: 30 }],
+      classificationOverrides: {}
+    };
+    const ds = new dsExports.DataSync('http://localhost:9999');
+    const result = await ds.syncLocalData();
+    assertEqual(result.success, true, '同步应成功');
+    assertEqual(uploaded.length, 1, '应上传 1 条记录');
+    assertEqual(uploaded[0].domain, 'github.com', '同步时域名应归一化');
+    assertEqual(uploaded[0].category, 'coding', '同步时应完成分类');
+  } finally {
+    dsExports.DataSync.prototype.uploadData = originalUpload;
+    dsExports.DataSync.prototype.pullFromServer = originalPull;
+    chrome.storage.local._data = previousData;
+  }
 });
 
 // ==================== Results ====================

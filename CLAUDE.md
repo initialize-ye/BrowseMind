@@ -11,7 +11,7 @@
 - 本地验证弹窗交互时，直接使用扩展弹窗。
 - 验证仪表盘时，通过扩展入口打开 `dashboard.html`，或直接作为扩展页面访问。
 - 语法检查：`node -c background.js && node -c popup.js && node -c dashboard.js && node -c dataSync.js && node -c dataProcessor.js && node -c shared.js`
-- 前端测试：`node test_frontend.js`（103 个测试，覆盖 DataProcessor、WebsiteClassifier、StatisticsAnalyzer、LocalAdvancedAnalyzer、Background 工具函数等）
+- 前端测试：`node test_frontend.js`（104 个测试，覆盖 DataProcessor、WebsiteClassifier、StatisticsAnalyzer、LocalAdvancedAnalyzer、Background 工具函数等）
 
 ### 后端开发
 ```bash

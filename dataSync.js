@@ -4,6 +4,16 @@ import { _toLocalDate, WebsiteClassifier } from './dataProcessor.js';
 
 const _syncLog = (...args) => { if (typeof DEBUG !== 'undefined' && DEBUG) console.log('[DataSync]', ...args); };
 
+// dataSync.js 不能从 shared.js 导入 extractDomain：shared.js 反而依赖 dataSync.js。
+// 这里保留一个本地解析器，供 syncLocalData 等同步路径使用。
+function _extractDomainForSync(url) {
+  try {
+    return WebsiteClassifier.normalizeDomain(new URL(url).hostname);
+  } catch {
+    return null;
+  }
+}
+
 // 后端 API 默认地址。
 // 自用部署：指向你自己的后端服务器。
 // ⚠️ 安全提示：明文 HTTP 传输意味着浏览记录在网络链路（公共 WiFi、运营商）上可被窃听。
@@ -765,7 +775,7 @@ export class DataSync {
 
       // 转换数据格式并分类（截断超长字段避免后端 422）
       const records = browsingData.map(record => {
-        const domain = extractDomain(record.url);
+        const domain = _extractDomainForSync(record.url);
         const title = record.title || '';
         const category = record.category || classifier.classify(domain || '', title, record.url || '');
 
@@ -809,7 +819,7 @@ export class DataSync {
     }
   }
 
-  // extractDomain 已移至 shared.js
+  // 供 UI 使用的 extractDomain 在 shared.js；同步路径使用本文件的 _extractDomainForSync。
 
   // 从服务器拉取浏览记录，按 url+visitTime 去重后合并到本地
   _pullMutex = Promise.resolve();
