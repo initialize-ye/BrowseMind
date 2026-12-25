@@ -39,6 +39,8 @@ jobs:
     steps:
     - name: Checkout code
       uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
 
     - name: Create release bundle
       run: git bundle create browsemind-release.bundle HEAD
