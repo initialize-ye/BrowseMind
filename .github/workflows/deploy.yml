@@ -40,6 +40,21 @@ jobs:
     - name: Checkout code
       uses: actions/checkout@v4
 
+    - name: Create release bundle
+      run: git bundle create browsemind-release.bundle HEAD
+
+    - name: Upload release bundle
+      uses: appleboy/scp-action@master
+      with:
+        host: ${{ secrets.SERVER_HOST }}
+        username: ${{ secrets.SERVER_USER }}
+        key: ${{ secrets.SSH_PRIVATE_KEY }}
+        port: ${{ secrets.SERVER_PORT || 22 }}
+        source: "browsemind-release.bundle"
+        target: "/tmp"
+        overwrite: true
+        timeout: 120s
+
     - name: Deploy to Server
       uses: appleboy/ssh-action@master
       with:
@@ -63,7 +78,7 @@ jobs:
           DB_PATH="/home/ubuntu/BrowseMind/backend/browsemind.db"
           DB_BACKUP="/tmp/browsemind_backup_$(date +%Y%m%d_%H%M%S).db"
           if [ -f "$DB_PATH" ]; then
-            python3 -c "import sqlite3,sys; s=sqlite3.connect('$DB_PATH'); d=sqlite3.connect('$DB_BACKUP'); d.backup(s); r=d.execute('PRAGMA integrity_check').fetchone()[0]; d.close(); s.close(); print('备份校验:', r); sys.exit(0 if r == 'ok' else 1)" || { echo "❌ 数据库在线备份失败"; exit 1; }
+            python3 -c "import sqlite3,sys; s=sqlite3.connect('file:' + '$DB_PATH' + '?mode=ro', uri=True); d=sqlite3.connect('$DB_BACKUP'); s.backup(d); r=d.execute('PRAGMA integrity_check').fetchone()[0]; c=d.execute('SELECT count(*) FROM sqlite_master').fetchone()[0]; d.close(); s.close(); print('备份校验:', r, 'schema_objects:', c); sys.exit(0 if r == 'ok' and c > 0 else 1)" || { echo "❌ 数据库在线备份失败"; exit 1; }
             echo "   数据库已备份到 $DB_BACKUP ($(du -h "$DB_PATH" | cut -f1))"
           fi
 
@@ -71,10 +86,17 @@ jobs:
           echo "🧹 清理旧备份..."
           ls -t /tmp/browsemind_backup_*.db 2>/dev/null | tail -n +4 | xargs rm -f 2>/dev/null || true
 
-          # 拉取最新代码
-          echo "📥 拉取最新代码..."
-          git fetch origin main
-          git reset --hard origin/main || { echo "❌ Git 同步失败"; exit 1; }
+          # 从 CI 上传的 bundle 同步代码（服务器直连 GitHub 偶发 SSL 超时）
+          echo "📥 同步发布包..."
+          RELEASE_BUNDLE="/tmp/browsemind-release.bundle"
+          if [ ! -s "$RELEASE_BUNDLE" ]; then
+            echo "❌ 发布包不存在或为空: $RELEASE_BUNDLE"
+            exit 1
+          fi
+          git fetch "$RELEASE_BUNDLE" HEAD || { echo "❌ 发布包读取失败"; exit 1; }
+          git reset --hard FETCH_HEAD || { echo "❌ Git 同步失败"; exit 1; }
+          git update-ref refs/remotes/origin/main FETCH_HEAD || true
+          rm -f "$RELEASE_BUNDLE"
 
           # 恢复数据库文件
           if [ -n "$DB_BACKUP" ] && [ -f "$DB_BACKUP" ]; then
@@ -111,7 +133,7 @@ jobs:
           # 更新依赖
           echo "📦 安装/更新依赖..."
           python -m pip install --upgrade pip || { echo "❌ pip 更新失败"; exit 1; }
-          python -m pip install --upgrade --force-reinstall -r requirements.txt || { echo "❌ 依赖安装失败"; exit 1; }
+          python -m pip install --upgrade -r requirements.txt || { echo "❌ 依赖安装失败"; exit 1; }
 
           # 检查关键依赖版本
           echo "🔎 检查 Python 和关键依赖版本..."
