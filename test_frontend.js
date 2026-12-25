@@ -33,6 +33,10 @@ global.chrome = {
       },
       async set(items) {
         Object.assign(this._data, items);
+      },
+      async remove(keys) {
+        if (typeof keys === 'string') { delete this._data[keys]; return; }
+        if (Array.isArray(keys)) for (const key of keys) delete this._data[key];
       }
     },
     onChanged: _chromeStub.storage.onChanged
@@ -68,7 +72,7 @@ function loadModule(filename, extraGlobals = {}, returnExpr) {
 }
 
 const dpExports = loadModule('dataProcessor.js', {},
-  '{ DataProcessor, WebsiteClassifier, StatisticsAnalyzer, LocalAdvancedAnalyzer, isTrackableTabUrl, STORAGE_QUOTA_BYTES, BACKUP_MAX_SNAPSHOTS, BACKUP_BUDGET_BYTES, BACKUP_MIN_INTERVAL_MS, BACKUP_CHANGE_THRESHOLD, QUOTA_WARN_RATIO, QUOTA_CRITICAL_RATIO, estimateUtf8Bytes, estimateJsonBytes, computeRecordsChecksum, sanitizeBrowsingRecords, packRecordsForBackup, unpackRecordsFromBackup, buildBackupSnapshot, verifyBackupSnapshot, shouldCreateBackup, planBackupRetention, computeStorageLevel, mergeBrowsingRecords }');
+  '{ DataProcessor, WebsiteClassifier, StatisticsAnalyzer, LocalAdvancedAnalyzer, splitSpanByLocalMidnight, isTrackableTabUrl, STORAGE_QUOTA_BYTES, BACKUP_MAX_SNAPSHOTS, BACKUP_BUDGET_BYTES, BACKUP_MIN_INTERVAL_MS, BACKUP_CHANGE_THRESHOLD, QUOTA_WARN_RATIO, QUOTA_CRITICAL_RATIO, estimateUtf8Bytes, estimateJsonBytes, computeRecordsChecksum, sanitizeBrowsingRecords, packRecordsForBackup, unpackRecordsFromBackup, buildBackupSnapshot, verifyBackupSnapshot, shouldCreateBackup, planBackupRetention, computeStorageLevel, mergeBrowsingRecords }');
 const dsExports = loadModule('dataSync.js', {
   chrome,
   fetch: () => Promise.resolve({ ok: true, json: () => Promise.resolve({}) }),
@@ -96,6 +100,7 @@ const bgSandbox = {
   Response: class Response {},
   // Provide symbols that background.js now imports via ES modules
   WebsiteClassifier: dpExports.WebsiteClassifier,
+  splitSpanByLocalMidnight: dpExports.splitSpanByLocalMidnight,
   isTrackableTabUrl: dpExports.isTrackableTabUrl,
   _toLocalDate: _toLocalDate,
   STORAGE_QUOTA_BYTES: dpExports.STORAGE_QUOTA_BYTES,
@@ -123,7 +128,8 @@ const bgContext = {
   recordKey: bgSandbox.recordKey,
   parseListString: bgSandbox.parseListString,
   isInQuietHours: bgSandbox.isInQuietHours,
-  startTrackingTab: bgSandbox.startTrackingTab
+  startTrackingTab: bgSandbox.startTrackingTab,
+  recoverActiveTab: bgSandbox.recoverActiveTab
 };
 
 const dpContext = {
@@ -153,6 +159,7 @@ const dsContext = { compressRecords: dsExports.compressRecords, decompressRecord
 let passed = 0;
 let failed = 0;
 const failures = [];
+const _asyncTests = [];
 
 function assert(condition, message) {
   if (!condition) {
@@ -174,7 +181,11 @@ function assertDeepEqual(actual, expected, message) {
 
 function test(name, fn) {
   try {
-    fn();
+    const result = fn();
+    if (result && typeof result.then === 'function') {
+      _asyncTests.push({ name, fn });
+      return;
+    }
     passed++;
     console.log(`  ✓ ${name}`);
   } catch (e) {
@@ -365,6 +376,29 @@ test('getHourlyDistribution() returns 24 hours', () => {
   assertEqual(hourly[0].visits, 0, 'Hour 0 should have 0 visits');
 });
 
+// ==================== 跨午夜会话拆分 ====================
+console.log('\n=== Local Midnight Split ===');
+
+test('splitSpanByLocalMidnight() 在本地午夜切分且总秒数不变', () => {
+  const start = new Date(2026, 0, 1, 23, 59, 30, 0).getTime();
+  const segments = dpExports.splitSpanByLocalMidnight(start, 90);
+  assertEqual(segments.length, 2, '跨午夜应拆成 2 段');
+  assertEqual(segments[0].duration, 30, '午夜前 30 秒');
+  assertEqual(segments[0].date, '2026-01-01', '第一段归属开始日');
+  assertEqual(segments[1].duration, 60, '午夜后 60 秒');
+  assertEqual(segments[1].date, '2026-01-02', '第二段归属次日');
+  assertEqual(segments[1].visitTime, new Date(2026, 0, 2, 0, 0, 0, 0).getTime(), '第二段从午夜开始');
+  assertEqual(segments.reduce((sum, seg) => sum + seg.duration, 0), 90, '拆分后总秒数守恒');
+});
+
+test('splitSpanByLocalMidnight() 处理跨多天和非法输入', () => {
+  const start = new Date(2026, 0, 1, 23, 0, 0, 0).getTime();
+  const segments = dpExports.splitSpanByLocalMidnight(start, 26 * 3600);
+  assertEqual(segments.reduce((sum, seg) => sum + seg.duration, 0), 26 * 3600, '多天总秒数守恒');
+  assert(segments.length >= 3, '跨多天应拆出至少 3 段');
+  assertDeepEqual(dpExports.splitSpanByLocalMidnight(0, 10), [], '非法起始时间应返回空数组');
+});
+
 // ==================== DataSync Tests ====================
 console.log('\n=== DataSync ===');
 
@@ -426,6 +460,9 @@ test('getPreferences() returns defaults when storage is empty', async () => {
   const prefs = await dsContext.getPreferences();
   assertEqual(prefs.apiBaseUrl, dsExports.DEFAULT_API_BASE_URL, 'Default API URL');
   assertEqual(prefs.autoSyncEnabled, true, 'Default autoSyncEnabled');
+  assertEqual(prefs.notificationsEnabled, true, 'Default notificationsEnabled');
+  assertEqual(prefs.focusLockEnabled, true, 'Default focusLockEnabled');
+  assertEqual(prefs.notificationSound, true, 'Default notificationSound');
   assertEqual(prefs.dataRetentionDays, 7, 'Default dataRetentionDays');
   assertEqual(prefs.analysisDays, 7, 'Default analysisDays');
 });
@@ -860,6 +897,14 @@ test('background 正常追踪普通网页', () => {
   assertEqual(chrome.storage.local._data._activeTab.url, 'https://github.com', '应记录 URL');
 });
 
+test('background 切换到不可追踪页面会清除旧活跃标签', () => {
+  chrome.storage.local._data = {};
+  bgContext.startTrackingTab({ id: 3, url: 'https://github.com', title: 'GitHub' });
+  assert(chrome.storage.local._data._activeTab, '普通网页应被追踪');
+  bgContext.startTrackingTab({ id: 4, url: 'chrome://extensions', title: 'Extensions' });
+  assertEqual(chrome.storage.local._data._activeTab, undefined, '切换到浏览器内部页应清除旧活动标签');
+});
+
 // ==================== 上架合规：标签页 URL 判定 ====================
 console.log('\n=== Compliance: Trackable Tab URL ===');
 
@@ -884,7 +929,6 @@ test('isTrackableTabUrl() 过滤扩展自身与浏览器内部页面', () => {
 console.log('\n=== Connection Diagnosis ===');
 
 // 异步测试收集器（在文件末尾统一 await 后再输出汇总）
-const _asyncTests = [];
 function asyncTest(name, fn) { _asyncTests.push({ name, fn }); }
 
 test('buildDiagnosis() 返回结构化结果且未知 code 回退 UNKNOWN', () => {
@@ -1272,6 +1316,37 @@ asyncTest('DataSync.syncLocalData() 正常构建域名与分类', async () => {
     dsExports.DataSync.prototype.uploadData = originalUpload;
     dsExports.DataSync.prototype.pullFromServer = originalPull;
     chrome.storage.local._data = previousData;
+  }
+});
+
+asyncTest('background 重启恢复最多补记 30 分钟并继续追踪', async () => {
+  const local = chrome.storage.local;
+  const previousData = local._data;
+  const oldTabs = chrome.tabs;
+  const oldWindows = chrome.windows;
+  local._data = {};
+  try {
+    const oldStart = Date.now() - 3 * 60 * 60 * 1000;
+    const saved = { tabId: 5, url: 'https://example.com/a', title: 'A', startTime: oldStart };
+    local._data._activeTab = saved;
+    chrome.tabs = {
+      get: async () => ({ id: 5, url: 'https://example.com/a', title: 'A', active: true, windowId: 1 }),
+      query: async () => []
+    };
+    chrome.windows = {
+      get: async () => ({ id: 1, focused: true }),
+      getLastFocused: async () => ({ id: 1, focused: true })
+    };
+    await bgContext.recoverActiveTab({ ...saved });
+    await new Promise(resolve => setTimeout(resolve, 120));
+    const records = local._data.browsingData || [];
+    const restored = records.reduce((sum, r) => sum + r.duration, 0);
+    assertEqual(restored, 1800, '恢复最多补记 30 分钟');
+    assert(local._data._activeTab && local._data._activeTab.startTime > oldStart, '恢复后从当前时间重新计时');
+  } finally {
+    chrome.tabs = oldTabs;
+    chrome.windows = oldWindows;
+    local._data = previousData;
   }
 });
 

@@ -1,6 +1,6 @@
 // BrowseMind 后台服务 - 负责监听标签页活动和记录浏览数据
 
-import { WebsiteClassifier, _toLocalDate, isTrackableTabUrl, STORAGE_QUOTA_BYTES, BACKUP_MAX_SNAPSHOTS, BACKUP_BUDGET_BYTES, BACKUP_MIN_INTERVAL_MS, BACKUP_CHANGE_THRESHOLD, QUOTA_WARN_RATIO, QUOTA_CRITICAL_RATIO, estimateJsonBytes, sanitizeBrowsingRecords, buildBackupSnapshot, verifyBackupSnapshot, shouldCreateBackup, planBackupRetention, computeStorageLevel, mergeBrowsingRecords } from './dataProcessor.js';
+import { WebsiteClassifier, _toLocalDate, splitSpanByLocalMidnight, isTrackableTabUrl, STORAGE_QUOTA_BYTES, BACKUP_MAX_SNAPSHOTS, BACKUP_BUDGET_BYTES, BACKUP_MIN_INTERVAL_MS, BACKUP_CHANGE_THRESHOLD, QUOTA_WARN_RATIO, QUOTA_CRITICAL_RATIO, estimateJsonBytes, sanitizeBrowsingRecords, buildBackupSnapshot, verifyBackupSnapshot, shouldCreateBackup, planBackupRetention, computeStorageLevel, mergeBrowsingRecords } from './dataProcessor.js';
 import { DataSync, getPreferences, DEFAULT_PREFERENCES, recordAutoSyncFailure, clearAutoSyncFailure, shouldAutoSyncNow } from './dataSync.js';
 
 const DEBUG = false;
@@ -30,7 +30,8 @@ async function getCachedPreferences() {
   }
 }
 
-// WebsiteClassifier 缓存（overrides/feedback 不变时复用实例）let _classifierCache = null;
+// WebsiteClassifier 缓存（overrides/feedback 不变时复用实例）
+let _classifierCache = null;
 let _classifierKey = '';
 function getCachedClassifier(overrides = {}, feedback = {}) {
   const key = JSON.stringify(overrides) + '|' + JSON.stringify(feedback);
@@ -56,6 +57,16 @@ let _activeTab = {
 function _persistActiveTab() {
   chrome.storage.local.set({ _activeTab: { ..._activeTab } });
 }
+
+function _clearActiveTab() {
+  _activeTab = { tabId: null, url: null, title: null, startTime: null };
+  chrome.storage.local.remove('_activeTab').catch(() => {});
+}
+
+// 空闲检测：无键盘/鼠标 5 分钟后停止累计，防止挂机时把时间全部算成浏览。
+const IDLE_DETECTION_SECONDS = 300;
+// service worker 重启恢复时最多补记 30 分钟，避免关机/休眠间隔被整段计入。
+const MAX_RECOVER_SECONDS = 30 * 60;
 
 // 专注会话状态
 let _focusSession = {
@@ -354,8 +365,7 @@ chrome.windows.onFocusChanged.addListener(async (windowId) => {
     if (windowId === chrome.windows.WINDOW_ID_NONE) {
       const ctx = await getSharedContext();
       await saveTabDuration(ctx);
-      _activeTab = { tabId: null, url: null, title: null, startTime: null };
-      chrome.storage.local.remove('_activeTab');
+      _clearActiveTab();
     } else {
       const [tab] = await chrome.tabs.query({ active: true, windowId });
       if (tab) {
@@ -386,10 +396,41 @@ chrome.windows.onFocusChanged.addListener(async (windowId) => {
   }
 });
 
+// ==================== 空闲检测 ====================
+// 用户离开电脑（idle / locked）时先结算再停止计时；回到 active 且 Chrome
+// 仍在前台时，才重新开始追踪，避免在后台应用里继续计时。
+try {
+  if (chrome.idle?.setDetectionInterval) {
+    chrome.idle.setDetectionInterval(IDLE_DETECTION_SECONDS);
+  }
+  chrome.idle?.onStateChanged?.addListener(async (state) => {
+    try {
+      if (state === 'active') {
+        const win = await chrome.windows.getLastFocused({ windowTypes: ['normal'] });
+        if (!win || !win.focused) return;
+        const [tab] = await chrome.tabs.query({ active: true, windowId: win.id });
+        if (tab) startTrackingTab(tab);
+        return;
+      }
+      const ctx = await getSharedContext();
+      await saveTabDuration(ctx);
+      _clearActiveTab();
+    } catch (e) {
+      console.warn('idle 状态处理失败:', e);
+    }
+  });
+} catch (e) {
+  console.warn('idle 监听注册失败:', e);
+}
+
 // 开始追踪标签页
 function startTrackingTab(tab) {
-  if (!tab.url || tab.url.startsWith('chrome://')) return;
-  if (!isTrackableTabUrl(tab.url)) return; // 扩展自身页面不追踪
+  if (!tab || !tab.url || !isTrackableTabUrl(tab.url)) {
+    // 切换到 chrome://、扩展自身页面或无效 URL 时，必须清掉旧活动标签，
+    // 否则之后会把这部分时间误记到上一个网站。
+    _clearActiveTab();
+    return;
+  }
 
   _activeTab = {
     tabId: tab.id,
@@ -452,18 +493,20 @@ async function saveTabDuration(ctx) {
   try { domain = WebsiteClassifier.normalizeDomain(new URL(_activeTab.url).hostname); } catch {}
   const category = classifier.classify(domain || '', _activeTab.title || '', _activeTab.url);
 
-  const record = {
-    url: (_activeTab.url || '').slice(0, 2048),
-    title: (_activeTab.title || '').slice(0, 2000),
-    domain: domain,
-    category: category,
-    visitTime: _activeTab.startTime,
-    duration: duration,
-    date: _toLocalDate(_activeTab.startTime)
-  };
-
-  // 存储到 chrome.storage
-  await addBrowsingRecord(record);
+  const url = (_activeTab.url || '').slice(0, 2048);
+  const title = (_activeTab.title || '').slice(0, 2000);
+  const segments = splitSpanByLocalMidnight(_activeTab.startTime, duration);
+  for (const seg of segments) {
+    await addBrowsingRecord({
+      url,
+      title,
+      domain,
+      category,
+      visitTime: seg.visitTime,
+      duration: seg.duration,
+      date: seg.date
+    });
+  }
 }
 
 // 构建记录指纹键（5秒窗口内视为同一条）
@@ -975,30 +1018,63 @@ chrome.storage.local.get('_activeFocusSession').then(async ({ _activeFocusSessio
   }
 }).catch(e => console.error('focus session restore failed:', e));
 
-// 恢复活跃标签状态（service worker 重启后，先刷新已积累的停留时间）
-chrome.storage.local.get('_activeTab').then(async ({ _activeTab: t }) => {
-  if (t && t.startTime && t.url) {
-    // 将 service worker 空闲期间积累的停留时间记录下来
-    const now = Date.now();
-    const ctx = await getSharedContext();
-    const preferences = ctx.preferences;
-    const duration = Math.floor((now - t.startTime) / 1000);
-    if (duration >= preferences.minVisitDurationSeconds) {
-      const overrides = ctx.classificationOverrides ?? {};
-      const feedback = ctx.classificationFeedback ?? {};
-      const classifier = getCachedClassifier(overrides, feedback);
-      let domain = null;
-      try { domain = WebsiteClassifier.normalizeDomain(new URL(t.url).hostname); } catch {}
-      const category = classifier.classify(domain || '', t.title || '', t.url);
+// 恢复活跃标签状态（service worker 重启后，先结算已积累的停留时间）
+async function recoverActiveTab(t) {
+  if (!t || !t.startTime || !t.url) return;
+
+  const ctx = await getSharedContext();
+  const preferences = ctx.preferences;
+  let tab = null;
+  try { tab = await chrome.tabs.get(t.tabId); } catch { tab = null; }
+
+  // 闸门 1：标签页已关闭、URL 已变化或已变成不可追踪页面时，丢弃旧状态，
+  // 避免把关机/休眠期间的时间误记到某个旧网页。
+  if (!tab || tab.url !== t.url || !isTrackableTabUrl(t.url)) {
+    _clearActiveTab();
+    log('丢弃待恢复的活跃标签：标签页不存在或 URL 已变化');
+    return;
+  }
+
+  const now = Date.now();
+  const rawDuration = Math.max(0, Math.floor((now - t.startTime) / 1000));
+  // 闸门 2：最多补记 30 分钟，避免关机 10 小时后被记成 10 小时浏览。
+  const duration = Math.min(rawDuration, MAX_RECOVER_SECONDS);
+  const minDuration = Number(preferences.minVisitDurationSeconds) || 0;
+  if (duration >= minDuration) {
+    const overrides = ctx.classificationOverrides ?? {};
+    const feedback = ctx.classificationFeedback ?? {};
+    const classifier = getCachedClassifier(overrides, feedback);
+    let domain = null;
+    try { domain = WebsiteClassifier.normalizeDomain(new URL(t.url).hostname); } catch {}
+    const category = classifier.classify(domain || '', t.title || '', t.url);
+    const url = (t.url || '').slice(0, 2048);
+    const title = (t.title || '').slice(0, 2000);
+    for (const seg of splitSpanByLocalMidnight(t.startTime, duration)) {
       await addBrowsingRecord({
-        url: (t.url || '').slice(0, 2048), title: (t.title || '').slice(0, 2000), domain, category,
-        visitTime: t.startTime, duration, date: _toLocalDate(t.startTime)
+        url, title, domain, category,
+        visitTime: seg.visitTime, duration: seg.duration, date: seg.date
       });
     }
-    // 继续追踪同一标签，但从当前时间开始（避免重复计时）
-    _activeTab = { ...t, startTime: now };
-    log('已恢复活跃标签状态，已刷新停留时间');
   }
+  if (rawDuration > MAX_RECOVER_SECONDS) {
+    log(`恢复停留时间已截断：${rawDuration}s → ${MAX_RECOVER_SECONDS}s`);
+  }
+
+  // 仅当标签仍是所在窗口的前台标签、且该窗口有焦点时才继续追踪；
+  // 否则等下一次 onActivated / onFocusChanged 再开始，防止后台空转计时。
+  let win = null;
+  try { win = await chrome.windows.get(t.windowId); } catch {}
+  if (tab.active && win && win.focused) {
+    _activeTab = { ...t, title: tab.title || t.title, startTime: now };
+    _persistActiveTab();
+    log('已恢复活跃标签状态，已刷新停留时间');
+  } else {
+    _clearActiveTab();
+  }
+}
+
+chrome.storage.local.get('_activeTab').then(async ({ _activeTab: t }) => {
+  await recoverActiveTab(t);
 }).catch(e => console.error('active tab restore failed:', e));
 
 // ==================== 专注会话 ====================

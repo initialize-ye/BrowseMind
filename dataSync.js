@@ -82,23 +82,24 @@ export function isInsecureApiBaseUrl(url) {
 export async function getPreferences() {
   const stored = await chrome.storage.local.get(ALL_PREF_KEYS);
   const defaults = DEFAULT_PREFERENCES;
+  const bool = (value, fallback) => value == null ? fallback : (value === true || value === 'true');
   return {
     apiBaseUrl: (stored.apiBaseUrl != null && stored.apiBaseUrl !== '') ? normalizeApiBaseUrl(stored.apiBaseUrl) : defaults.apiBaseUrl,
-    autoSyncEnabled: stored.autoSyncEnabled === true || stored.autoSyncEnabled === 'true',
+    autoSyncEnabled: bool(stored.autoSyncEnabled, defaults.autoSyncEnabled),
     autoSyncDebounceMs: stored.autoSyncDebounceMs != null ? Number(stored.autoSyncDebounceMs) : defaults.autoSyncDebounceMs,
     autoSyncMinIntervalMs: stored.autoSyncMinIntervalMs != null ? Number(stored.autoSyncMinIntervalMs) : defaults.autoSyncMinIntervalMs,
     dataRetentionDays: stored.dataRetentionDays != null ? Number(stored.dataRetentionDays) : defaults.dataRetentionDays,
     minVisitDurationSeconds: stored.minVisitDurationSeconds != null ? Number(stored.minVisitDurationSeconds) : defaults.minVisitDurationSeconds,
-    notificationsEnabled: stored.notificationsEnabled === true || stored.notificationsEnabled === 'true',
+    notificationsEnabled: bool(stored.notificationsEnabled, defaults.notificationsEnabled),
     blackholeThresholdMinutes: stored.blackholeThresholdMinutes != null ? Number(stored.blackholeThresholdMinutes) : defaults.blackholeThresholdMinutes,
     analysisDays: stored.analysisDays != null ? Number(stored.analysisDays) : defaults.analysisDays,
-    interventionsEnabled: stored.interventionsEnabled === true || stored.interventionsEnabled === 'true',
+    interventionsEnabled: bool(stored.interventionsEnabled, defaults.interventionsEnabled),
     domainAllowlist: stored.domainAllowlist != null ? stored.domainAllowlist : defaults.domainAllowlist,
     quietHoursStart: stored.quietHoursStart != null ? stored.quietHoursStart : defaults.quietHoursStart,
     quietHoursEnd: stored.quietHoursEnd != null ? stored.quietHoursEnd : defaults.quietHoursEnd,
     focusDurations: stored.focusDurations != null ? stored.focusDurations : defaults.focusDurations,
-    focusLockEnabled: stored.focusLockEnabled != null ? (stored.focusLockEnabled === true || stored.focusLockEnabled === 'true') : defaults.focusLockEnabled,
-    dailySummaryEnabled: stored.dailySummaryEnabled === true || stored.dailySummaryEnabled === 'true',
+    focusLockEnabled: bool(stored.focusLockEnabled, defaults.focusLockEnabled),
+    dailySummaryEnabled: bool(stored.dailySummaryEnabled, defaults.dailySummaryEnabled),
     dailySummaryHour: stored.dailySummaryHour != null ? Number(stored.dailySummaryHour) : defaults.dailySummaryHour,
     // 规则引擎
     rules: stored.rules || defaults.rules,
@@ -109,7 +110,7 @@ export async function getPreferences() {
     chartScheme: stored.chartScheme || defaults.chartScheme,
     // 通知
     notificationHistory: stored.notificationHistory || defaults.notificationHistory,
-    notificationSound: stored.notificationSound === true || stored.notificationSound === 'true'
+    notificationSound: bool(stored.notificationSound, defaults.notificationSound)
   };
 }
 

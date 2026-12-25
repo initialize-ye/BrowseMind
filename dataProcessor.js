@@ -7,6 +7,41 @@ export function _toLocalDate(ts) {
 }
 
 /**
+ * 把一段跨本地午夜的停留时间切成多条记录（纯函数）。
+ * 每段 duration 之和严格等于传入的秒数（余数补到最后一段）。
+ * @param {number} startTime 起始时间戳（毫秒）
+ * @param {number} durationSeconds 停留秒数
+ * @returns {Array<{visitTime:number, duration:number, date:string}>}
+ */
+export function splitSpanByLocalMidnight(startTime, durationSeconds) {
+  const start = Number(startTime);
+  const total = Math.max(0, Math.floor(Number(durationSeconds) || 0));
+  if (!Number.isFinite(start) || start <= 0) return [];
+  if (total === 0) return [{ visitTime: start, duration: 0, date: _toLocalDate(start) }];
+
+  const end = start + total * 1000;
+  const segments = [];
+  let cursor = start;
+  let guard = 0;
+  while (cursor < end && guard++ < 400) {
+    const d = new Date(cursor);
+    const nextMidnight = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1).getTime();
+    const segEnd = Math.min(end, nextMidnight);
+    segments.push({
+      visitTime: cursor,
+      duration: Math.max(0, Math.floor((segEnd - cursor) / 1000)),
+      date: _toLocalDate(cursor)
+    });
+    if (segEnd <= cursor) break;
+    cursor = segEnd;
+  }
+  if (!segments.length) return [];
+  const allocated = segments.reduce((sum, seg) => sum + seg.duration, 0);
+  segments[segments.length - 1].duration += total - allocated;
+  return segments;
+}
+
+/**
  * 判断一个标签页 URL 是否属于「可统计的用户浏览页面」。
  * 扩展自身页面（popup/dashboard/focus/blocked）、浏览器内部页面都不可统计。
  * @param {string} url
