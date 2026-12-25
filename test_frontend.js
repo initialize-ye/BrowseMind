@@ -72,12 +72,13 @@ function loadModule(filename, extraGlobals = {}, returnExpr) {
 }
 
 const dpExports = loadModule('dataProcessor.js', {},
-  '{ DataProcessor, WebsiteClassifier, StatisticsAnalyzer, LocalAdvancedAnalyzer, splitSpanByLocalMidnight, isTrackableTabUrl, STORAGE_QUOTA_BYTES, BACKUP_MAX_SNAPSHOTS, BACKUP_BUDGET_BYTES, BACKUP_MIN_INTERVAL_MS, BACKUP_CHANGE_THRESHOLD, QUOTA_WARN_RATIO, QUOTA_CRITICAL_RATIO, estimateUtf8Bytes, estimateJsonBytes, computeRecordsChecksum, sanitizeBrowsingRecords, packRecordsForBackup, unpackRecordsFromBackup, buildBackupSnapshot, verifyBackupSnapshot, shouldCreateBackup, planBackupRetention, computeStorageLevel, mergeBrowsingRecords }');
+  '{ DataProcessor, WebsiteClassifier, StatisticsAnalyzer, LocalAdvancedAnalyzer, splitSpanByLocalMidnight, withBrowsingDataLock, isTrackableTabUrl, STORAGE_QUOTA_BYTES, BACKUP_MAX_SNAPSHOTS, BACKUP_BUDGET_BYTES, BACKUP_MIN_INTERVAL_MS, BACKUP_CHANGE_THRESHOLD, QUOTA_WARN_RATIO, QUOTA_CRITICAL_RATIO, estimateUtf8Bytes, estimateJsonBytes, computeRecordsChecksum, sanitizeBrowsingRecords, packRecordsForBackup, unpackRecordsFromBackup, buildBackupSnapshot, verifyBackupSnapshot, shouldCreateBackup, planBackupRetention, computeStorageLevel, mergeBrowsingRecords }');
 const dsExports = loadModule('dataSync.js', {
   chrome,
   fetch: () => Promise.resolve({ ok: true, json: () => Promise.resolve({}) }),
   module: { exports: {} },
   crypto: { randomUUID: () => 'test-uuid' },
+  withBrowsingDataLock: dpExports.withBrowsingDataLock,
   WebsiteClassifier: dpExports.WebsiteClassifier,
   _toLocalDate: function(ts) { const d = new Date(ts); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; }
 }, '{ DataSync, compressRecords, decompressRecords, formatDuration, validateBrowsingData, getPreferences, normalizeApiBaseUrl, isInsecureApiBaseUrl, DEFAULT_API_BASE_URL, buildDiagnosis, classifyHttpStatus, classifyFetchError, classifyErrorMessage, diagnoseConnection, formatDiagnosisText, renderDiagnosisHtml, describeSyncFailure, computeBackoffDelay, recordAutoSyncFailure, clearAutoSyncFailure, shouldAutoSyncNow, AUTO_SYNC_BACKOFF_BASE_MS, AUTO_SYNC_BACKOFF_MAX_MS, DIAGNOSIS_TIMEOUT_MS }');
@@ -101,6 +102,7 @@ const bgSandbox = {
   // Provide symbols that background.js now imports via ES modules
   WebsiteClassifier: dpExports.WebsiteClassifier,
   splitSpanByLocalMidnight: dpExports.splitSpanByLocalMidnight,
+  withBrowsingDataLock: dpExports.withBrowsingDataLock,
   isTrackableTabUrl: dpExports.isTrackableTabUrl,
   _toLocalDate: _toLocalDate,
   STORAGE_QUOTA_BYTES: dpExports.STORAGE_QUOTA_BYTES,
@@ -129,7 +131,11 @@ const bgContext = {
   parseListString: bgSandbox.parseListString,
   isInQuietHours: bgSandbox.isInQuietHours,
   startTrackingTab: bgSandbox.startTrackingTab,
-  recoverActiveTab: bgSandbox.recoverActiveTab
+  recoverActiveTab: bgSandbox.recoverActiveTab,
+  addBrowsingRecord: bgSandbox.addBrowsingRecord,
+  flushPendingRecords: bgSandbox.flushPendingRecords,
+  cleanOldData: bgSandbox.cleanOldData,
+  collectHistoryData: bgSandbox.collectHistoryData
 };
 
 const dpContext = {
@@ -143,6 +149,7 @@ const dpContext = {
   estimateUtf8Bytes: dpExports.estimateUtf8Bytes,
   estimateJsonBytes: dpExports.estimateJsonBytes,
   computeRecordsChecksum: dpExports.computeRecordsChecksum,
+  withBrowsingDataLock: dpExports.withBrowsingDataLock,
   sanitizeBrowsingRecords: dpExports.sanitizeBrowsingRecords,
   packRecordsForBackup: dpExports.packRecordsForBackup,
   unpackRecordsFromBackup: dpExports.unpackRecordsFromBackup,
@@ -1346,6 +1353,43 @@ asyncTest('background 重启恢复最多补记 30 分钟并继续追踪', async 
   } finally {
     chrome.tabs = oldTabs;
     chrome.windows = oldWindows;
+    local._data = previousData;
+  }
+});
+
+asyncTest('background 清理旧数据期间的新写入不会被旧快照覆盖', async () => {
+  const local = chrome.storage.local;
+  const previousData = local._data;
+  const previousCreateBackup = bgSandbox.createBackup;
+  const oldVisitTime = Date.now() - 30 * 24 * 60 * 60 * 1000;
+  local._data = {
+    dataRetentionDays: 7,
+    browsingData: [{
+      url: 'https://old.example/page', title: 'Old', domain: 'old.example',
+      category: 'other', visitTime: oldVisitTime, duration: 10, date: _toLocalDate(oldVisitTime)
+    }]
+  };
+  // 模拟 createBackup 在清理持有锁时耗时，让新记录在此期间进入待写入缓冲。
+  bgSandbox.createBackup = async () => {
+    await new Promise(resolve => setTimeout(resolve, 120));
+    return { ok: true };
+  };
+  try {
+    const cleaning = bgContext.cleanOldData();
+    await new Promise(resolve => setTimeout(resolve, 20));
+    const now = Date.now();
+    await bgContext.addBrowsingRecord({
+      url: 'https://new.example/page', title: 'New', domain: 'new.example',
+      category: 'other', visitTime: now, duration: 10, date: _toLocalDate(now)
+    });
+    await cleaning;
+    await new Promise(resolve => setTimeout(resolve, 160));
+    const rows = local._data.browsingData || [];
+    assertEqual(rows.length, 1, '清理后应保留清理期间的新记录');
+    assertEqual(rows[0].url, 'https://new.example/page', '新记录不能被旧快照覆盖');
+    assert(!rows.some(r => r.url === 'https://old.example/page'), '旧记录应被清理');
+  } finally {
+    bgSandbox.createBackup = previousCreateBackup;
     local._data = previousData;
   }
 });

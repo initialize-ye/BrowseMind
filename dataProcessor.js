@@ -6,6 +6,20 @@ export function _toLocalDate(ts) {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
+// browsingData 的「读-改-写」跨上下文互斥锁。
+// 扩展页面与 service worker 同属一个 chrome-extension:// origin，Web Locks
+// 可以串行化它们的写入；环境不支持时回退到模块内 Promise 队列。
+let _browsingDataLockFallback = Promise.resolve();
+export function withBrowsingDataLock(fn) {
+  if (typeof navigator !== 'undefined' && navigator.locks && typeof navigator.locks.request === 'function') {
+    return navigator.locks.request('browsemind:browsingData', { mode: 'exclusive' }, () => fn());
+  }
+  const previous = _browsingDataLockFallback;
+  let release;
+  _browsingDataLockFallback = new Promise(resolve => { release = resolve; });
+  return previous.then(() => fn()).finally(() => release());
+}
+
 /**
  * 把一段跨本地午夜的停留时间切成多条记录（纯函数）。
  * 每段 duration 之和严格等于传入的秒数（余数补到最后一段）。

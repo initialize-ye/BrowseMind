@@ -1,6 +1,6 @@
 // BrowseMind 数据同步模块 - 与后端服务通信
 
-import { _toLocalDate, WebsiteClassifier } from './dataProcessor.js';
+import { _toLocalDate, WebsiteClassifier, withBrowsingDataLock } from './dataProcessor.js';
 
 const _syncLog = (...args) => { if (typeof DEBUG !== 'undefined' && DEBUG) console.log('[DataSync]', ...args); };
 
@@ -842,32 +842,35 @@ export class DataSync {
     const serverRecords = await response.json();
     if (!serverRecords || !serverRecords.length) return;
 
-    const { browsingData = [] } = await chrome.storage.local.get('browsingData');
-    const existingKeys = new Set(browsingData.map(r => `${r.url}-${r.visitTime}`));
-    let added = 0;
+    // 与服务 worker / 其他扩展页串行化读改写，避免覆盖同步期间新采集的记录。
+    await withBrowsingDataLock(async () => {
+      const { browsingData = [] } = await chrome.storage.local.get('browsingData');
+      const existingKeys = new Set(browsingData.map(r => `${r.url}-${r.visitTime}`));
+      let added = 0;
 
-    for (const sr of serverRecords) {
-      const visitTime = new Date(sr.visit_time).getTime();
-      const key = `${sr.url}-${visitTime}`;
-      if (existingKeys.has(key)) continue;
+      for (const sr of serverRecords) {
+        const visitTime = new Date(sr.visit_time).getTime();
+        const key = `${sr.url}-${visitTime}`;
+        if (existingKeys.has(key)) continue;
 
-      browsingData.push({
-        url: sr.url,
-        title: sr.title || '',
-        domain: sr.domain || '',
-        category: sr.category || 'other',
-        visitTime,
-        duration: sr.duration || 0,
-        date: sr.date || _toLocalDate(visitTime)
-      });
-      existingKeys.add(key);
-      added++;
-    }
+        browsingData.push({
+          url: sr.url,
+          title: sr.title || '',
+          domain: sr.domain || '',
+          category: sr.category || 'other',
+          visitTime,
+          duration: sr.duration || 0,
+          date: sr.date || _toLocalDate(visitTime)
+        });
+        existingKeys.add(key);
+        added++;
+      }
 
-    if (added > 0) {
-      await chrome.storage.local.set({ browsingData });
-      _syncLog(`从服务器拉取了 ${added} 条新记录`);
-    }
+      if (added > 0) {
+        await chrome.storage.local.set({ browsingData });
+        _syncLog(`从服务器拉取了 ${added} 条新记录`);
+      }
+    });
     } finally { release(); }
   }
 

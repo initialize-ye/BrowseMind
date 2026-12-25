@@ -1,6 +1,6 @@
 // BrowseMind 后台服务 - 负责监听标签页活动和记录浏览数据
 
-import { WebsiteClassifier, _toLocalDate, splitSpanByLocalMidnight, isTrackableTabUrl, STORAGE_QUOTA_BYTES, BACKUP_MAX_SNAPSHOTS, BACKUP_BUDGET_BYTES, BACKUP_MIN_INTERVAL_MS, BACKUP_CHANGE_THRESHOLD, QUOTA_WARN_RATIO, QUOTA_CRITICAL_RATIO, estimateJsonBytes, sanitizeBrowsingRecords, buildBackupSnapshot, verifyBackupSnapshot, shouldCreateBackup, planBackupRetention, computeStorageLevel, mergeBrowsingRecords } from './dataProcessor.js';
+import { WebsiteClassifier, _toLocalDate, splitSpanByLocalMidnight, withBrowsingDataLock, isTrackableTabUrl, STORAGE_QUOTA_BYTES, BACKUP_MAX_SNAPSHOTS, BACKUP_BUDGET_BYTES, BACKUP_MIN_INTERVAL_MS, BACKUP_CHANGE_THRESHOLD, QUOTA_WARN_RATIO, QUOTA_CRITICAL_RATIO, estimateJsonBytes, sanitizeBrowsingRecords, buildBackupSnapshot, verifyBackupSnapshot, shouldCreateBackup, planBackupRetention, computeStorageLevel, mergeBrowsingRecords } from './dataProcessor.js';
 import { DataSync, getPreferences, DEFAULT_PREFERENCES, recordAutoSyncFailure, clearAutoSyncFailure, shouldAutoSyncNow } from './dataSync.js';
 
 const DEBUG = false;
@@ -97,16 +97,13 @@ chrome.runtime.onInstalled.addListener(async () => {
 
 // Service worker 即将终止时，刷新待写入的浏览记录
 chrome.runtime.onSuspend?.addListener(() => {
-  if (_pendingRecords.length && _flushTimer) {
-    clearTimeout(_flushTimer);
-    _flushTimer = null;
-    // 同步写入（onSuspend 不保证异步完成，但值得尝试）
-    chrome.storage.local.get('browsingData').then(({ browsingData = [] }) => {
-      browsingData.push(..._pendingRecords);
-      if (browsingData.length > MAX_RECORDS) browsingData.splice(0, browsingData.length - MAX_RECORDS);
-      _pendingRecords = [];
-      chrome.storage.local.set({ browsingData });
-    }).catch(() => {});
+  if (_pendingRecords.length) {
+    if (_flushTimer) {
+      clearTimeout(_flushTimer);
+      _flushTimer = null;
+    }
+    // 走与正常写入相同的锁和配额处理，避免绕过锁直接覆盖主数据。
+    flushPendingRecords().catch(e => console.warn('onSuspend 刷新失败:', e));
   }
 });
 
@@ -557,27 +554,29 @@ async function flushPendingRecords() {
   const toFlush = _pendingRecords;
   _pendingRecords = [];
   try {
-    const { browsingData } = await chrome.storage.local.get('browsingData');
-    const base = Array.isArray(browsingData) ? browsingData : [];
-    if (!Array.isArray(browsingData)) {
-      // 主数据结构损坏：不阻塞本次写入，交给完整性检查尝试从备份恢复
-      console.error('browsingData 不是数组，触发完整性检查');
-      updateDataHealth({ lastCorruptAt: Date.now(), lastCorruptReason: 'browsingData_not_array' }).catch(() => {});
-      ensureDataIntegrity('flush').catch(e => console.warn('完整性检查失败:', e));
-    }
-    base.push(...toFlush);
-    // 硬上限：超出时丢弃最旧的记录（必须告知用户）
-    if (base.length > MAX_RECORDS) {
-      const dropped = base.length - MAX_RECORDS;
-      base.splice(0, dropped);
-      recordDataLoss(dropped, 'max_records').catch(e => console.warn('记录丢失状态写入失败:', e));
-    }
-    // 写入前容量预检（低频：最多每分钟一次）
-    if (Date.now() - _lastQuotaCheckAt > QUOTA_CHECK_INTERVAL_MS) {
-      _lastQuotaCheckAt = Date.now();
-      checkStorageQuota().catch(e => console.warn('配额预检失败:', e));
-    }
-    await chrome.storage.local.set({ browsingData: base });
+    await withBrowsingDataLock(async () => {
+      const { browsingData } = await chrome.storage.local.get('browsingData');
+      const base = Array.isArray(browsingData) ? browsingData : [];
+      if (!Array.isArray(browsingData)) {
+        // 主数据结构损坏：不阻塞本次写入，交给完整性检查尝试从备份恢复
+        console.error('browsingData 不是数组，触发完整性检查');
+        updateDataHealth({ lastCorruptAt: Date.now(), lastCorruptReason: 'browsingData_not_array' }).catch(() => {});
+        ensureDataIntegrity('flush').catch(e => console.warn('完整性检查失败:', e));
+      }
+      base.push(...toFlush);
+      // 硬上限：超出时丢弃最旧的记录（必须告知用户）
+      if (base.length > MAX_RECORDS) {
+        const dropped = base.length - MAX_RECORDS;
+        base.splice(0, dropped);
+        recordDataLoss(dropped, 'max_records').catch(e => console.warn('记录丢失状态写入失败:', e));
+      }
+      // 写入前容量预检（低频：最多每分钟一次）
+      if (Date.now() - _lastQuotaCheckAt > QUOTA_CHECK_INTERVAL_MS) {
+        _lastQuotaCheckAt = Date.now();
+        checkStorageQuota().catch(e => console.warn('配额预检失败:', e));
+      }
+      await chrome.storage.local.set({ browsingData: base });
+    });
     _flushRetryCount = 0;
   } catch (e) {
     // 存储写入失败（如 QUOTA_BYTES 超限），将记录推回缓冲区等待重试
@@ -782,7 +781,8 @@ async function createBackup(reason = 'manual', opts = {}) {
  * 从备份恢复（合并式：只补齐缺失记录，绝不覆盖已有数据）
  * @param {{index?:number, reason?:string}} [opts] index>=0 时指定第几份（0=最新）
  */
-async function restoreFromBackup(opts = {}) {
+// 调用方必须已经持有 withBrowsingDataLock（Web Locks 不支持重入）。
+async function _restoreFromBackupLocked(opts = {}) {
   const index = Number.isInteger(opts.index) ? opts.index : -1;
   const reason = opts.reason || 'manual';
   try {
@@ -828,52 +828,58 @@ async function restoreFromBackup(opts = {}) {
   }
 }
 
+async function restoreFromBackup(opts = {}) {
+  return withBrowsingDataLock(() => _restoreFromBackupLocked(opts));
+}
+
 /**
  * 完整性检查：识别损坏数据 → 修复/隔离；严重损坏 → 自动从备份恢复。
  * 空数据不做自动恢复（可能是用户主动清空），只标记待恢复。
  */
 async function ensureDataIntegrity(reason = 'startup') {
   try {
-    await updateDataHealth({ lastIntegrityCheckAt: Date.now() });
-    const stored = await chrome.storage.local.get(['browsingData', BACKUP_KEY]);
-    const browsingData = stored.browsingData;
-    const hasBackup = Array.isArray(stored[BACKUP_KEY]) && stored[BACKUP_KEY].length > 0;
+    return await withBrowsingDataLock(async () => {
+      await updateDataHealth({ lastIntegrityCheckAt: Date.now() });
+      const stored = await chrome.storage.local.get(['browsingData', BACKUP_KEY]);
+      const browsingData = stored.browsingData;
+      const hasBackup = Array.isArray(stored[BACKUP_KEY]) && stored[BACKUP_KEY].length > 0;
 
-    if (!Array.isArray(browsingData)) {
-      await updateDataHealth({ lastCorruptAt: Date.now(), lastCorruptReason: 'browsingData_not_array' });
-      const restored = await restoreFromBackup({ reason: `auto:${reason}:not_array` });
-      return { ok: restored.ok, action: 'restored', detail: restored };
-    }
-
-    if (browsingData.length === 0) {
-      if (hasBackup) {
-        await updateDataHealth({ restoreAvailable: true, emptyDetectedAt: Date.now() });
-        return { ok: true, action: 'empty_with_backup' };
+      if (!Array.isArray(browsingData)) {
+        await updateDataHealth({ lastCorruptAt: Date.now(), lastCorruptReason: 'browsingData_not_array' });
+        const restored = await _restoreFromBackupLocked({ reason: `auto:${reason}:not_array` });
+        return { ok: restored.ok, action: 'restored', detail: restored };
       }
-      return { ok: true, action: 'empty' };
-    }
 
-    const result = sanitizeBrowsingRecords(browsingData);
-    if (result.records.length === 0) {
-      // 全部记录都无效 → 判定为损坏，自动恢复
-      await updateDataHealth({ lastCorruptAt: Date.now(), lastCorruptReason: 'all_records_invalid' });
-      const restored = await restoreFromBackup({ reason: `auto:${reason}:all_invalid` });
-      return { ok: restored.ok, action: 'restored', detail: restored };
-    }
+      if (browsingData.length === 0) {
+        if (hasBackup) {
+          await updateDataHealth({ restoreAvailable: true, emptyDetectedAt: Date.now() });
+          return { ok: true, action: 'empty_with_backup' };
+        }
+        return { ok: true, action: 'empty' };
+      }
 
-    if (result.dropped > 0 || result.repaired > 0) {
-      await chrome.storage.local.set({ browsingData: result.records });
-      _recentRecordKeys = null;
-      await updateDataHealth({
-        lastCorruptAt: Date.now(),
-        lastCorruptReason: reason,
-        corruptedDropped: result.dropped,
-        corruptedRepaired: result.repaired
-      });
-      await showNotification('warning', `检测到 ${result.dropped} 条损坏记录已隔离，${result.repaired} 条已自动修复。`);
-      return { ok: true, action: 'sanitized', dropped: result.dropped, repaired: result.repaired };
-    }
-    return { ok: true, action: 'clean' };
+      const result = sanitizeBrowsingRecords(browsingData);
+      if (result.records.length === 0) {
+        // 全部记录都无效 → 判定为损坏，自动恢复
+        await updateDataHealth({ lastCorruptAt: Date.now(), lastCorruptReason: 'all_records_invalid' });
+        const restored = await _restoreFromBackupLocked({ reason: `auto:${reason}:all_invalid` });
+        return { ok: restored.ok, action: 'restored', detail: restored };
+      }
+
+      if (result.dropped > 0 || result.repaired > 0) {
+        await chrome.storage.local.set({ browsingData: result.records });
+        _recentRecordKeys = null;
+        await updateDataHealth({
+          lastCorruptAt: Date.now(),
+          lastCorruptReason: reason,
+          corruptedDropped: result.dropped,
+          corruptedRepaired: result.repaired
+        });
+        await showNotification('warning', `检测到 ${result.dropped} 条损坏记录已隔离，${result.repaired} 条已自动修复。`);
+        return { ok: true, action: 'sanitized', dropped: result.dropped, repaired: result.repaired };
+      }
+      return { ok: true, action: 'clean' };
+    });
   } catch (e) {
     console.warn('完整性检查失败:', e);
     return { ok: false, action: 'error', error: String(e && e.message) };
@@ -977,20 +983,24 @@ async function collectHistoryData() {
       };
     });
 
-  // 合并策略：已有的本地记录（含 duration > 0 和 domain/category）优先
-  const { browsingData = [] } = await chrome.storage.local.get('browsingData');
-  const existingMap = new Map(browsingData.map(r => [`${r.url}-${r.visitTime}`, r]));
+  // 合并策略：已有的本地记录（含 duration > 0 和 domain/category）优先。
+  // 在锁内重新读取当前数据，避免覆盖采集期间新写入的浏览记录。
+  const unique = await withBrowsingDataLock(async () => {
+    const { browsingData = [] } = await chrome.storage.local.get('browsingData');
+    const existingMap = new Map(browsingData.map(r => [`${r.url}-${r.visitTime}`, r]));
 
-  // 仅在 key 不冲突，或历史记录能补充缺失字段时才写入
-  for (const hist of records) {
-    const key = `${hist.url}-${hist.visitTime}`;
-    if (!existingMap.has(key)) {
-      existingMap.set(key, hist);
+    // 仅在 key 不冲突，或历史记录能补充缺失字段时才写入
+    for (const hist of records) {
+      const key = `${hist.url}-${hist.visitTime}`;
+      if (!existingMap.has(key)) {
+        existingMap.set(key, hist);
+      }
     }
-  }
 
-  const unique = Array.from(existingMap.values());
-  await chrome.storage.local.set({ browsingData: unique, lastCollectTime: Date.now() });
+    const merged = Array.from(existingMap.values());
+    await chrome.storage.local.set({ browsingData: merged, lastCollectTime: Date.now() });
+    return merged;
+  });
   log(`已采集 ${records.length} 条历史记录，合并后共 ${unique.length} 条`);
 }
 
@@ -1200,17 +1210,19 @@ maybeRunStartupIntegrity();
 
 async function cleanOldData() {
   const preferences = await getPreferences();
-  const { browsingData = [] } = await chrome.storage.local.get('browsingData');
-  const retentionStart = Date.now() - preferences.dataRetentionDays * 24 * 60 * 60 * 1000;
-  const filtered = browsingData.filter(r => r.visitTime > retentionStart);
-  if (filtered.length !== browsingData.length) {
-    // 清理前先留一份备份，避免保留期调整导致数据不可挽回
-    await createBackup('before-clean').catch(e => console.warn('清理前备份失败:', e));
-    await chrome.storage.local.set({ browsingData: filtered });
-    log(`清理旧数据：${browsingData.length - filtered.length} 条已移除`);
-    // 重置去重缓存，避免已清理记录的 key 阻止重新记录
-    _recentRecordKeys = null;
-  }
+  await withBrowsingDataLock(async () => {
+    const { browsingData = [] } = await chrome.storage.local.get('browsingData');
+    const retentionStart = Date.now() - preferences.dataRetentionDays * 24 * 60 * 60 * 1000;
+    const filtered = browsingData.filter(r => r.visitTime > retentionStart);
+    if (filtered.length !== browsingData.length) {
+      // 清理前先留一份备份，避免保留期调整导致数据不可挽回
+      await createBackup('before-clean').catch(e => console.warn('清理前备份失败:', e));
+      await chrome.storage.local.set({ browsingData: filtered });
+      log(`清理旧数据：${browsingData.length - filtered.length} 条已移除`);
+      // 重置去重缓存，避免已清理记录的 key 阻止重新记录
+      _recentRecordKeys = null;
+    }
+  });
 }
 
 async function checkDailySummary() {

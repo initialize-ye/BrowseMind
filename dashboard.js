@@ -1,7 +1,7 @@
 // BrowseMind 仪表盘 - 数据可视化与分析工作台
 /* global Chart */
 
-import { DataProcessor, WebsiteClassifier, StatisticsAnalyzer, LocalAdvancedAnalyzer, HabitScorer, sanitizeBrowsingRecords, mergeBrowsingRecords } from './dataProcessor.js';
+import { DataProcessor, WebsiteClassifier, StatisticsAnalyzer, LocalAdvancedAnalyzer, HabitScorer, sanitizeBrowsingRecords, mergeBrowsingRecords, withBrowsingDataLock } from './dataProcessor.js';
 import { DataSync, getPreferences, escapeHtml, validateBrowsingData, fetchWithRetry, formatDuration, authFetch, clearAuthTokenCache, DEFAULT_API_BASE_URL, DEFAULT_PREFERENCES, normalizeApiBaseUrl, isInsecureApiBaseUrl, formatDiagnosisText, renderDiagnosisHtml, describeSyncFailure } from './dataSync.js';
 import { prefersReducedMotion, chartAnimation, todayString, toLocalDate, extractDomain, calculateDailyTrend, getChartPalette, invalidateChartPalette, getChartPaletteWithAlpha, applyAccentColor, getCategoryColors, CATEGORY_MAP, GOAL_TYPE_NAMES, getGridColor, showConfirm, setupModalFocusTrap, teardownModalFocusTrap, renderAIReport, destroyAIReportChart, renderBlackholesToContainer, setClassifier } from './shared.js';
 
@@ -2880,10 +2880,14 @@ async function handleImportFile(e) {
       throw new Error(`文件中的记录全部无效（${sanitized.dropped} 条被拒绝）`);
     }
 
-    // 合并策略：本地优先，新数据追加（只增不减）
-    const { browsingData = [] } = await chrome.storage.local.get('browsingData');
-    const merged = mergeBrowsingRecords(browsingData, sanitized.records);
-    await chrome.storage.local.set({ browsingData: merged.records });
+    // 合并策略：本地优先，新数据追加（只增不减）；锁内重读，避免覆盖
+    // 导入期间后台新采集的浏览记录。
+    const merged = await withBrowsingDataLock(async () => {
+      const { browsingData = [] } = await chrome.storage.local.get('browsingData');
+      const result = mergeBrowsingRecords(browsingData, sanitized.records);
+      await chrome.storage.local.set({ browsingData: result.records });
+      return result;
+    });
 
     const repairNote = sanitized.repaired ? `，修复 ${sanitized.repaired} 条` : '';
     const dropNote = sanitized.dropped ? `，拒绝 ${sanitized.dropped} 条无效记录` : '';
@@ -2905,7 +2909,9 @@ async function handleImportFile(e) {
 async function clearLocalData() {
   const confirmed = await showConfirm('确定清空本地浏览数据吗？自动备份仍会保留，可在「数据健康与备份」中恢复。', { okLabel: '清空', danger: true });
   if (!confirmed) return;
-  await chrome.storage.local.set({ browsingData: [] });
+  await withBrowsingDataLock(async () => {
+    await chrome.storage.local.set({ browsingData: [] });
+  });
   setNote('本地数据已清空（自动备份仍保留，可在「数据健康与备份」恢复）', 'success');
   log('本地浏览数据已清空');
   await refreshDashboard();

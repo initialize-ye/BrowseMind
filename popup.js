@@ -1,7 +1,7 @@
 // BrowseMind Popup 脚本 - 展示浏览数据统计（图表增强版）
 /* global Chart */
 
-import { DataProcessor, WebsiteClassifier, StatisticsAnalyzer, LocalAdvancedAnalyzer, HabitScorer, isTrackableTabUrl } from './dataProcessor.js';
+import { DataProcessor, WebsiteClassifier, StatisticsAnalyzer, LocalAdvancedAnalyzer, HabitScorer, isTrackableTabUrl, withBrowsingDataLock } from './dataProcessor.js';
 import { DataSync, getPreferences, escapeHtml, validateBrowsingData, formatDuration, authFetch, formatDiagnosisText, renderDiagnosisHtml, describeSyncFailure } from './dataSync.js';
 import { chartAnimation, todayString, toLocalDate, extractDomain, calculateDailyTrend, getChartPalette, invalidateChartPalette, getChartPaletteWithAlpha, applyAccentColor, getCategoryColors, CATEGORY_MAP, GOAL_TYPE_NAMES, renderBlackholesToContainer, showConfirm, setupModalFocusTrap, teardownModalFocusTrap, renderAIReport, destroyAIReportChart, setClassifier } from './shared.js';
 
@@ -474,14 +474,19 @@ async function cleanOldData() {
     btn.disabled = true;
     btn.textContent = '清理中...';
     const preferences = await getPreferences();
-    const { browsingData = [] } = await chrome.storage.local.get('browsingData');
-    const retentionStart = Date.now() - preferences.dataRetentionDays * 24 * 60 * 60 * 1000;
-    const filtered = browsingData.filter(r => r.visitTime > retentionStart);
-    const removed = browsingData.length - filtered.length;
+    let removed = 0;
+    await withBrowsingDataLock(async () => {
+      const { browsingData = [] } = await chrome.storage.local.get('browsingData');
+      const retentionStart = Date.now() - preferences.dataRetentionDays * 24 * 60 * 60 * 1000;
+      const filtered = browsingData.filter(r => r.visitTime > retentionStart);
+      removed = browsingData.length - filtered.length;
+      if (removed > 0) {
+        await chrome.storage.local.set({ browsingData: filtered });
+      }
+    });
     if (removed === 0) {
       btn.textContent = '无旧数据';
     } else {
-      await chrome.storage.local.set({ browsingData: filtered });
       btn.textContent = `已清理 ${removed} 条`;
       await loadData();
     }
@@ -740,10 +745,12 @@ function showNoteInput() {
 async function addQuickNote(text) {
   text = (text || '').trim();
   if (!text) { notifyPopup('info', '请输入笔记内容'); return; }
-  const storage = await chrome.storage.local.get('browsingData');
-  const data = storage.browsingData || [];
-  data.push({ url: 'note://quick-note', title: text, domain: 'note', category: 'note', visitTime: Date.now(), duration: 0, date: todayString(), isNote: true });
-  await chrome.storage.local.set({ browsingData: data });
+  await withBrowsingDataLock(async () => {
+    const storage = await chrome.storage.local.get('browsingData');
+    const data = storage.browsingData || [];
+    data.push({ url: 'note://quick-note', title: text, domain: 'note', category: 'note', visitTime: Date.now(), duration: 0, date: todayString(), isNote: true });
+    await chrome.storage.local.set({ browsingData: data });
+  });
   const area = document.getElementById('noteInputArea');
   if (area) area.remove();
   notifyPopup('success', '备注已保存');
