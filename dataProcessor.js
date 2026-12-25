@@ -971,7 +971,7 @@ export function computeRecordsChecksum(records) {
   let hash = 0x811c9dc5;
   for (let i = 0; i < list.length; i++) {
     const r = list[i];
-    const line = (r && typeof r === 'object') ? _checksumLine(r) : ' ';
+    const line = (r && typeof r === 'object') ? _checksumLine(r) : '\0';
     for (let j = 0; j < line.length; j++) {
       hash ^= line.charCodeAt(j);
       hash = Math.imul(hash, 0x01000193) >>> 0;
@@ -1176,16 +1176,4 @@ export function mergeBrowsingRecords(existing, incoming) {
     appended.push(r);
   }
   return { records: base.concat(appended), added: appended.length, skipped };
-}
-
-// 导出模块
-if (typeof module !== 'undefined' && module.exports) {
-  module.exports = {
-    DataProcessor, WebsiteClassifier, StatisticsAnalyzer, LocalAdvancedAnalyzer, HabitScorer, isTrackableTabUrl,
-    STORAGE_QUOTA_BYTES, BACKUP_MAX_SNAPSHOTS, BACKUP_BUDGET_BYTES, BACKUP_MIN_INTERVAL_MS, BACKUP_CHANGE_THRESHOLD,
-    QUOTA_WARN_RATIO, QUOTA_CRITICAL_RATIO,
-    estimateUtf8Bytes, estimateJsonBytes, computeRecordsChecksum, sanitizeBrowsingRecords,
-    packRecordsForBackup, unpackRecordsFromBackup, buildBackupSnapshot, verifyBackupSnapshot,
-    shouldCreateBackup, planBackupRetention, computeStorageLevel, mergeBrowsingRecords
-  };
 }

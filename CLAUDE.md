@@ -11,17 +11,24 @@
 - 本地验证弹窗交互时，直接使用扩展弹窗。
 - 验证仪表盘时，通过扩展入口打开 `dashboard.html`，或直接作为扩展页面访问。
 - 语法检查：`node -c background.js && node -c popup.js && node -c dashboard.js && node -c dataSync.js && node -c dataProcessor.js && node -c shared.js`
-- 前端测试：`node test_frontend.js`（70 个测试，覆盖 DataProcessor、WebsiteClassifier、StatisticsAnalyzer、LocalAdvancedAnalyzer、Background 工具函数等）
+- 前端测试：`node test_frontend.js`（103 个测试，覆盖 DataProcessor、WebsiteClassifier、StatisticsAnalyzer、LocalAdvancedAnalyzer、Background 工具函数等）
 
 ### 后端开发
 ```bash
 cd backend
-pip install -r requirements.txt
+pip install -r requirements-dev.txt
 python main.py
 ```
 
 本地启动后，API 文档地址：
 - `http://localhost:8000/docs`
+
+后端测试（需要 Python 3.11 和 `requirements-dev.txt`）：
+```bash
+cd backend
+python -m pytest test_unit.py -q --timeout=30 -n 4
+```
+当前基线：135 passed。测试和构建由 `.github/workflows/ci.yml` 执行；后端部署前必须通过 `backend-tests`。
 
 ### AI 配置
 ```bash
@@ -66,6 +73,7 @@ BrowseMind 由 Chrome 扩展前端和 FastAPI 后端两部分组成。
 ## 数据流
 - 浏览行为先由 `background.js` 采集并保存到 `chrome.storage.local`。
 - popup 与 dashboard 的统计展示主要基于本地存储计算，因此即使不连后端也能完成本地可视化。
+- 首次接入时，用户在仪表盘「设置 → 服务器接入认证」填写服务端 `.env` 的 `AUTH_BOOTSTRAP_TOKEN`；仪表盘调用 `POST /api/auth/token`（`X-Bootstrap-Token`）换取服务端签发的访问令牌并存入本机 `authToken`。
 - 用户触发同步后，`dataSync.js` 会把标准化后的记录上传到 `/api/upload`。
 - AI 分析、高级分析、云端目标进度、提醒等服务端功能依赖当前 `userId` 已同步到后端的数据。
 

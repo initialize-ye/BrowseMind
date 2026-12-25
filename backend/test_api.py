@@ -4,11 +4,32 @@ BrowseMind 后端 API 测试脚本
 
 import requests
 import json
+import os
 from datetime import datetime, timedelta
 import random
 
 BASE_URL = "http://localhost:8000"
 TEST_USER_ID = "test_user_001"
+_AUTH_TOKEN = None
+
+
+def get_auth_headers():
+    """用服务端接入密钥换取访问令牌（手工脚本，正式回归请跑 test_unit.py）。"""
+    global _AUTH_TOKEN
+    if _AUTH_TOKEN:
+        return {"X-Auth-Token": _AUTH_TOKEN}
+    bootstrap = os.getenv("AUTH_BOOTSTRAP_TOKEN", "").strip()
+    if not bootstrap:
+        raise RuntimeError("运行前请设置 AUTH_BOOTSTRAP_TOKEN（与服务端 .env 一致）")
+    response = requests.post(
+        f"{BASE_URL}/api/auth/token",
+        json={"user_id": TEST_USER_ID},
+        headers={"X-Bootstrap-Token": bootstrap},
+        timeout=10,
+    )
+    response.raise_for_status()
+    _AUTH_TOKEN = response.json()["token"]
+    return {"X-Auth-Token": _AUTH_TOKEN}
 
 
 def test_root():
@@ -61,7 +82,7 @@ def test_upload():
         "records": records
     }
 
-    response = requests.post(f"{BASE_URL}/api/upload", json=data)
+    response = requests.post(f"{BASE_URL}/api/upload", json=data, headers=get_auth_headers())
     print(f"状态码: {response.status_code}")
     print(f"响应: {response.json()}")
     return response.status_code == 200
@@ -71,7 +92,7 @@ def test_get_records():
     """测试获取记录"""
     print("\n=== 测试获取记录 ===")
 
-    response = requests.get(f"{BASE_URL}/api/records/{TEST_USER_ID}?days=7")
+    response = requests.get(f"{BASE_URL}/api/records/{TEST_USER_ID}?days=7", headers=get_auth_headers())
     print(f"状态码: {response.status_code}")
 
     if response.status_code == 200:
@@ -89,7 +110,7 @@ def test_get_analysis():
     """测试获取分析"""
     print("\n=== 测试获取分析 ===")
 
-    response = requests.get(f"{BASE_URL}/api/analysis/{TEST_USER_ID}?days=7")
+    response = requests.get(f"{BASE_URL}/api/analysis/{TEST_USER_ID}?days=7", headers=get_auth_headers())
     print(f"状态码: {response.status_code}")
 
     if response.status_code == 200:
@@ -113,7 +134,7 @@ def test_get_stats():
     """测试获取统计概览"""
     print("\n=== 测试获取统计概览 ===")
 
-    response = requests.get(f"{BASE_URL}/api/stats/{TEST_USER_ID}")
+    response = requests.get(f"{BASE_URL}/api/stats/{TEST_USER_ID}", headers=get_auth_headers())
     print(f"状态码: {response.status_code}")
 
     if response.status_code == 200:

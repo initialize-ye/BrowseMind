@@ -10,12 +10,35 @@ on:
   workflow_dispatch:  # 允许手动触发
 
 jobs:
+  backend-tests:
+    runs-on: ubuntu-latest
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.11'
+        cache: pip
+        cache-dependency-path: |
+          backend/requirements.txt
+          backend/requirements-dev.txt
+    - name: Install test dependencies
+      working-directory: backend
+      run: |
+        python -m pip install --upgrade pip
+        python -m pip install -r requirements.txt -r requirements-dev.txt
+    - name: Run backend tests
+      working-directory: backend
+      run: python -m pytest test_unit.py -q --timeout=30 -n 2
+
   deploy:
+    needs: backend-tests
     runs-on: ubuntu-latest
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v3
+      uses: actions/checkout@v4
 
     - name: Deploy to Server
       uses: appleboy/ssh-action@master

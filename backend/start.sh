@@ -89,7 +89,11 @@ else
     fi
     if grep -qE '^[[:space:]]*AI_MODEL[[:space:]]*=[[:space:]]*(deepseek-chat|deepseek-reasoner)' "$SCRIPT_DIR/.env" 2>/dev/null; then
         warn "AI_MODEL 是已停用的模型（2026-07-24 停用），调用会失败并回退到规则分析"
-        echo "   修复> 把 .env 里的 AI_MODEL 改为 deepseek-v4-flash"
+        echo "   修复> 把 .env 里的 AI_MODEL 改为 deepseek-flash"
+    fi
+    if ! grep -qE '^[[:space:]]*AUTH_BOOTSTRAP_TOKEN[[:space:]]*=[[:space:]]*[^[:space:]]+' "$SCRIPT_DIR/.env" 2>/dev/null; then
+        warn "AUTH_BOOTSTRAP_TOKEN 未配置：扩展无法领取访问令牌"
+        echo "   修复> 生成至少 32 字符的随机密钥并写入 .env 的 AUTH_BOOTSTRAP_TOKEN"
     fi
 fi
 

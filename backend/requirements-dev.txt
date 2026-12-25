@@ -1,0 +1,6 @@
+# 本地 / CI 测试依赖（不进入生产 venv）
+-r requirements.txt
+pytest==9.2.0
+pytest-timeout==2.4.0
+pytest-xdist==3.9.0
+requests==2.34.2

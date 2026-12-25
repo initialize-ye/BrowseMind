@@ -17,7 +17,9 @@ from sqlalchemy import text as sa_text
 from datetime import datetime, timedelta
 from typing import List
 import csv
+import hmac
 import io
+from ipaddress import ip_address, ip_network
 import json
 import os
 import secrets
@@ -28,6 +30,7 @@ from config import (
     mask_user_id,
     validate_config,
     build_cors_config,
+    AUTH_BOOTSTRAP_TOKEN,
     REQUIRE_HTTPS,
     REQUIRE_TOKEN_FOR_READ,
     IS_PRODUCTION,
@@ -51,7 +54,7 @@ from schemas import (
 from ai_analyzer import AIAnalyzer
 from advanced_analyzer import AdvancedAnalyzer
 
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.3.0"
 
 # 创建 FastAPI 应用
 app = FastAPI(
@@ -68,15 +71,39 @@ app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 # 不需要认证的路径（公开端点）
 AUTH_SKIP_PATHS = ['/', '/health', '/docs', '/openapi.json', '/redoc']
 
-# 禁止"首次自动注册 token"的路径前缀：这些端点必须使用已绑定且有效的 token，
-# 否则攻击者可以用任意新 token 冒充他人执行破坏性操作（如删除账号数据）。
-STRICT_AUTH_PREFIXES = ('/api/auth/revoke',)
-
 # 写操作方法集合（用于 HTTPS 强制判断）
 WRITE_METHODS = ('POST', 'PUT', 'PATCH', 'DELETE')
 
 # 本机回环地址：这些来源的直连请求不视为公网明文传输
 LOOPBACK_HOSTS = ('127.0.0.1', '::1', 'localhost', 'testclient', 'testserver')
+
+
+def _is_trusted_proxy(client_host: str) -> bool:
+    """是否信任该直连地址发来的 X-Forwarded-* 头。
+
+    默认只信任本机回环（同机 Nginx 反代）。如反向代理在另一台机器，
+    在 .env 用 TRUSTED_PROXY_IPS 配置它的 IP/CIDR；否则客户端可以伪造
+    X-Forwarded-Proto: https 绕过 REQUIRE_HTTPS。
+    """
+    if not client_host:
+        return False
+    if client_host in ('localhost', 'testclient', 'testserver'):
+        return True
+    try:
+        client_ip = ip_address(client_host)
+    except ValueError:
+        return False
+    raw = os.getenv('TRUSTED_PROXY_IPS') or '127.0.0.1,::1'
+    for part in raw.split(','):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            if client_ip in ip_network(part, strict=False):
+                return True
+        except ValueError:
+            continue
+    return False
 
 
 def _json_error(detail: str, status_code: int, headers: dict = None) -> StreamingResponse:
@@ -89,12 +116,16 @@ def _json_error(detail: str, status_code: int, headers: dict = None) -> Streamin
     )
 
 
-def _extract_user_id_from_path(path: str, method: str, body_data: dict, db) -> str:
+def _extract_user_id_from_path(path: str, method: str, db) -> str:
     """从请求中提取目标 user_id。
 
     - 路径中直接带 user_id 的端点（records/analysis/stats/goals 等）
     - PUT/DELETE /api/goals/{goal_id} 需查库反查所属 user_id
-    - /api/upload 等从 body 取
+    - /api/upload 的 user_id 在 JSON body 中，由路由处理函数校验
+
+    注意：这里不能为了读取 body 消耗 ASGI receive 流。Starlette 0.27 的
+    BaseHTTPMiddleware 不会缓存并回放请求体，认证中间件读一次 body 会让
+    下游路由永久等待。因此 body 内的身份校验放到路由内部完成。
     """
     parts = [p for p in path.strip('/').split('/') if p]
     user_id_keywords = (
@@ -117,32 +148,34 @@ def _extract_user_id_from_path(path: str, method: str, body_data: dict, db) -> s
             return parts[i + 1]
         if part in user_id_keywords and i + 1 < len(parts):
             return parts[i + 1]
-    return (body_data or {}).get('user_id')
+    return None
 
 
 def _is_secure_request(request: Request) -> bool:
     """判断请求是否经由 HTTPS。
 
-    优先信任反向代理注入的 X-Forwarded-Proto（取第一个值，兼容多级代理），
-    其次看 Forwarded 头，最后回退到 ASGI scope 的 scheme。
+    仅当直连地址是受信任的反向代理时，才采信 X-Forwarded-Proto
+    （取第一个值，兼容多级代理）或 Forwarded 头；否则回退到 ASGI
+    scope 的 scheme，防止客户端伪造头部绕过 REQUIRE_HTTPS。
 
     本机回环直连（无任何代理头）视为安全，避免误伤本地开发与本机健康检查。
     """
-    forwarded_proto = request.headers.get('x-forwarded-proto') or request.headers.get('x-forwarded-protocol')
-    if forwarded_proto:
-        first = forwarded_proto.split(',')[0].strip().lower()
-        return first == 'https'
-
-    forwarded = request.headers.get('forwarded')
-    if forwarded:
-        for part in forwarded.split(';'):
-            kv = part.strip()
-            if kv.lower().startswith('proto='):
-                return kv.split('=', 1)[1].strip().strip('"').lower() == 'https'
-        # 有 Forwarded 头但没有 proto 段：保守起见视为不安全
-        return False
-
     client_host = request.client.host if request.client else None
+    if _is_trusted_proxy(client_host):
+        forwarded_proto = request.headers.get('x-forwarded-proto') or request.headers.get('x-forwarded-protocol')
+        if forwarded_proto:
+            first = forwarded_proto.split(',')[0].strip().lower()
+            return first == 'https'
+
+        forwarded = request.headers.get('forwarded')
+        if forwarded:
+            for part in forwarded.split(';'):
+                kv = part.strip()
+                if kv.lower().startswith('proto='):
+                    return kv.split('=', 1)[1].strip().strip('"').lower() == 'https'
+            # 有 Forwarded 头但没有 proto 段：保守起见视为不安全
+            return False
+
     if client_host in LOOPBACK_HOSTS:
         return True
 
@@ -185,7 +218,11 @@ class HTTPSMiddleware(BaseHTTPMiddleware):
 
 
 class AuthMiddleware(BaseHTTPMiddleware):
-    """Token 认证中间件：token 与 user_id 绑定，防止跨用户越权访问。"""
+    """Token 认证中间件：token 与 user_id 绑定，防止跨用户越权访问。
+
+    不读取请求体，只从路径（必要时反查目标所属用户）得到目标 user_id。
+    `/api/upload` 的 user_id 在请求体里，由该路由在解析完成后校验。
+    """
     async def dispatch(self, request: Request, call_next):
         path = request.url.path
         method = request.method
@@ -197,72 +234,37 @@ class AuthMiddleware(BaseHTTPMiddleware):
 
         token = request.headers.get('X-Auth-Token')
         is_get = method == 'GET'
-        is_strict = path.startswith(STRICT_AUTH_PREFIXES)
 
         # 渐进兼容：无 token 的 GET（含匿名排行榜）保持放行；写操作必须有 token
         # 开启 REQUIRE_TOKEN_FOR_READ 后（建议生产环境），读接口也必须带 token
         if not token:
-            if is_get and not REQUIRE_TOKEN_FOR_READ and not is_strict:
+            if is_get and not REQUIRE_TOKEN_FOR_READ:
                 return await call_next(request)
             return _json_error("缺少认证 token（X-Auth-Token header）", 401)
 
-        # 读取 body 一次（后续 handler 仍需读到），用于提取 user_id。
-        # Starlette 的 BaseHTTPMiddleware 用 _CachedRequest 包装请求：
-        # 调用 request.body() 后 body 会被缓存，并通过 wrapped_receive 自动
-        # 回放给下游 handler，因此这里不需要（也不能）手动替换 request._receive。
-        body = await request.body()
-        body_data = None
-        if body:
-            try:
-                body_data = json.loads(body)
-            except (json.JSONDecodeError, UnicodeDecodeError):
-                pass
-
         db = SessionLocal()
         try:
-            target_user_id = _extract_user_id_from_path(path, method, body_data, db)
             existing = db.query(UserToken).filter(UserToken.token == token).first()
-            if existing:
-                # 已吊销的 token 直接拒绝
-                if existing.revoked:
-                    return _json_error("token 已失效，请重新获取", 401)
-                # 核心校验：token 只能访问其绑定的 user_id
-                if target_user_id and existing.user_id != target_user_id:
-                    logger.warning(
-                        "越权访问被拒绝: token=%s 绑定=%s 目标=%s %s %s",
-                        mask_token(token), mask_user_id(existing.user_id),
-                        mask_user_id(target_user_id), method, path
-                    )
-                    return _json_error("token 与目标用户不匹配", 403)
-                existing.last_used_at = local_now()
-                db.commit()
-            elif is_get:
-                # 未注册 token 的 GET：无绑定关系可校验，放行（兼容老客户端）
-                # 开启 REQUIRE_TOKEN_FOR_READ 后不允许未注册 token 读取
-                if REQUIRE_TOKEN_FOR_READ or is_strict:
-                    return _json_error("token 无效，请先通过 /api/auth/token 获取", 401)
-                pass
-            elif is_strict:
-                # 高危端点：不允许"首次自动注册"，必须是已绑定的有效 token
-                return _json_error("需要已绑定的有效 token，请先通过 /api/auth/token 获取", 401)
-            else:
-                # 写操作 + 未注册 token：保持首次自动注册（兼容存量安装），
-                # 注册后即与 user_id 绑定，后续不能再跨用户使用
-                if not target_user_id:
-                    return _json_error("无法从请求中确定用户身份", 401)
-                try:
-                    db.add(UserToken(token=token, user_id=target_user_id, source='client'))
-                    db.commit()
-                    logger.info(
-                        "自动注册客户端自报 token: %s -> %s",
-                        mask_token(token), mask_user_id(target_user_id)
-                    )
-                except Exception:
-                    db.rollback()
-                    # 并发注册：以库中已有绑定为准，继续走绑定校验
-                    existing = db.query(UserToken).filter(UserToken.token == token).first()
-                    if not existing or existing.user_id != target_user_id:
-                        return _json_error("token 与目标用户不匹配", 403)
+            if not existing or existing.revoked:
+                return _json_error(
+                    "token 无效或已失效，请在仪表盘「插件设置 → 服务器接入认证」重新绑定",
+                    401
+                )
+
+            # 对于把 user_id 放在路径中的接口，直接执行归属校验。
+            target_user_id = _extract_user_id_from_path(path, method, db)
+            if target_user_id and existing.user_id != target_user_id:
+                logger.warning(
+                    "越权访问被拒绝: token=%s 绑定=%s 目标=%s %s %s",
+                    mask_token(token), mask_user_id(existing.user_id),
+                    mask_user_id(target_user_id), method, path
+                )
+                return _json_error("token 与目标用户不匹配", 403)
+
+            # 供没有把 user_id 放在路径里的路由（尤其是 /api/upload）做归属校验。
+            request.state.auth_user_id = existing.user_id
+            existing.last_used_at = local_now()
+            db.commit()
         finally:
             db.close()
 
@@ -413,6 +415,12 @@ async def upload_browsing_data(
     - user_id: 用户唯一标识
     - records: 浏览记录列表
     """
+    # /api/upload 的 user_id 在请求体里，中间件无法在不消耗请求体的情况下
+    # 校验归属，因此在这里（FastAPI 已解析完 body）做最终校验。
+    auth_user_id = getattr(request.state, 'auth_user_id', None)
+    if auth_user_id != batch.user_id:
+        raise HTTPException(status_code=403, detail="token 与目标用户不匹配")
+
     try:
         saved_count = 0
 
@@ -1656,14 +1664,14 @@ def issue_token(
     请求体：{"user_id": "<用户标识>"}
 
     行为：
-    - 未携带 token：直接签发一个绑定到 user_id 的新 token（首次接入场景）
     - 携带有效 token：仅允许为该 token 已绑定的 user_id 签发（用于 token 轮换）
+    - 无有效 token：必须提供正确的 X-Bootstrap-Token（服务端 .env 的
+      AUTH_BOOTSTRAP_TOKEN），才可为该 user_id 签发新 token
+    - 不提供、不校验或错误地配置接入密钥时，拒绝签发，不再允许
+      “客户端自报 user_id + 任意 token”完成首次绑定
 
     返回：{"token": "...", "user_id": "...", "issued_at": "..."}
     客户端需把 token 放到后续所有请求的 X-Auth-Token header。
-
-    注意：这是对现有"客户端自报 token + 服务端自动注册"路径的增强，
-    老客户端不调用本端点仍可继续工作。
     """
     user_id = str((body or {}).get('user_id') or '').strip()
     if not user_id:
@@ -1672,12 +1680,30 @@ def issue_token(
         raise HTTPException(status_code=400, detail="user_id 过长（最大 100 字符）")
 
     current = request.headers.get('X-Auth-Token')
+    authorized = False
     if current:
         row = db.query(UserToken).filter(UserToken.token == current).first()
-        if not row or row.revoked:
-            raise HTTPException(status_code=401, detail="当前 token 无效或已吊销")
-        if row.user_id != user_id:
-            raise HTTPException(status_code=403, detail="token 与目标用户不匹配")
+        if row and not row.revoked:
+            if row.user_id != user_id:
+                raise HTTPException(status_code=403, detail="token 与目标用户不匹配")
+            authorized = True
+        elif row and row.revoked:
+            # 已吊销 token 不允许用于轮换；如持有接入密钥仍可重新领取。
+            authorized = False
+
+    if not authorized:
+        supplied = request.headers.get('X-Bootstrap-Token') or ''
+        expected = AUTH_BOOTSTRAP_TOKEN
+        if not expected:
+            raise HTTPException(
+                status_code=503,
+                detail="服务端未配置 AUTH_BOOTSTRAP_TOKEN，无法签发访问令牌，请管理员先配置 .env"
+            )
+        if not supplied or not hmac.compare_digest(supplied, expected):
+            raise HTTPException(
+                status_code=401,
+                detail="缺少或无效的服务端接入密钥（X-Bootstrap-Token）"
+            )
 
     # secrets.token_urlsafe(32) -> 43 字符，约 256 bit 熵
     new_token = secrets.token_urlsafe(32)

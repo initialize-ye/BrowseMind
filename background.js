@@ -68,17 +68,12 @@ let _focusSession = {
   focusTabId: null
 };
 
-// 初始化：加载历史记录 + 创建右键菜单 + 生成认证 token
+// 初始化：加载历史记录 + 创建右键菜单
 chrome.runtime.onInstalled.addListener(async () => {
   try {
     log('BrowseMind 已安装');
-    // 生成认证 token（首次安装时）
-    const { authToken } = await chrome.storage.local.get('authToken');
-    if (!authToken) {
-      const token = crypto.randomUUID();
-      await chrome.storage.local.set({ authToken: token });
-      log('已生成认证 token');
-    }
+    // 不再生成“客户端自报 token”。访问令牌由服务端在仪表盘
+    //「设置 → 服务器接入认证」中用 AUTH_BOOTSTRAP_TOKEN 签发并存入 authToken。
     await migrateOrCreateRules();
     collectHistoryData();
     createContextMenus();
@@ -379,6 +374,9 @@ chrome.windows.onFocusChanged.addListener(async (windowId) => {
           }
         }
         const ctx = await getSharedContext();
+        // 在 Chrome 多个窗口之间切换时，先结算旧窗口的停留时间再追踪新窗口；
+        // 否则 startTrackingTab 会直接覆盖 _activeTab，丢掉上一段浏览时间。
+        await saveTabDuration(ctx);
         startTrackingTab(tab);
         await checkTabIntervention(tab, ctx);
       }

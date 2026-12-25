@@ -2,7 +2,7 @@
 /* global Chart */
 
 import { DataProcessor, WebsiteClassifier, StatisticsAnalyzer, LocalAdvancedAnalyzer, HabitScorer, sanitizeBrowsingRecords, mergeBrowsingRecords } from './dataProcessor.js';
-import { DataSync, getPreferences, escapeHtml, validateBrowsingData, fetchWithRetry, formatDuration, authFetch, DEFAULT_API_BASE_URL, DEFAULT_PREFERENCES, normalizeApiBaseUrl, isInsecureApiBaseUrl, formatDiagnosisText, renderDiagnosisHtml, describeSyncFailure } from './dataSync.js';
+import { DataSync, getPreferences, escapeHtml, validateBrowsingData, fetchWithRetry, formatDuration, authFetch, clearAuthTokenCache, DEFAULT_API_BASE_URL, DEFAULT_PREFERENCES, normalizeApiBaseUrl, isInsecureApiBaseUrl, formatDiagnosisText, renderDiagnosisHtml, describeSyncFailure } from './dataSync.js';
 import { prefersReducedMotion, chartAnimation, todayString, toLocalDate, extractDomain, calculateDailyTrend, getChartPalette, invalidateChartPalette, getChartPaletteWithAlpha, applyAccentColor, getCategoryColors, CATEGORY_MAP, GOAL_TYPE_NAMES, getGridColor, showConfirm, setupModalFocusTrap, teardownModalFocusTrap, renderAIReport, destroyAIReportChart, renderBlackholesToContainer, setClassifier } from './shared.js';
 
 setClassifier(WebsiteClassifier);
@@ -354,6 +354,7 @@ function applyPreferencesToForm(preferences) {
 async function loadPreferences() {
   const preferences = await getPreferences();
   applyPreferencesToForm(preferences);
+  await refreshServerAuthState();
   return preferences;
 }
 function readPreferencesFromForm() {
@@ -390,6 +391,66 @@ async function initDataSync() {
     _connectionCache = { result: null, diag: null, time: 0 };
   }
   return dataSync;
+}
+
+// ==================== 服务器接入认证 ====================
+// AUTH_BOOTSTRAP_TOKEN 只保存在 chrome.storage.local（不会进入 getPreferences，
+// 因此也不会随云端设置同步被上传）。用它换取服务端签发的 X-Auth-Token。
+function setServerAuthStatus(message, kind = 'muted') {
+  const el = document.getElementById('serverAuthStatus');
+  if (!el) return;
+  el.textContent = message;
+  el.style.color = kind === 'danger' ? 'var(--red)' : kind === 'success' ? 'var(--green)' : 'var(--muted)';
+}
+async function refreshServerAuthState() {
+  const { authToken, bootstrapToken } = await chrome.storage.local.get(['authToken', 'bootstrapToken']);
+  const input = document.getElementById('bootstrapTokenInput');
+  if (input) input.value = bootstrapToken || '';
+  if (authToken) {
+    setServerAuthStatus('已绑定访问令牌', 'success');
+  } else if (bootstrapToken) {
+    setServerAuthStatus('已保存接入密钥，但尚未绑定访问令牌', 'muted');
+  } else {
+    setServerAuthStatus('尚未绑定访问令牌', 'muted');
+  }
+}
+async function bindServerAccess() {
+  const button = document.getElementById('bindServerAuthBtn');
+  const input = document.getElementById('bootstrapTokenInput');
+  const key = (input?.value || '').trim();
+  if (!key) {
+    setServerAuthStatus('请先填写服务端 .env 中的 AUTH_BOOTSTRAP_TOKEN', 'danger');
+    return;
+  }
+  setButtonBusy(button, true, '绑定中...');
+  setServerAuthStatus('正在向服务器领取访问令牌...', 'muted');
+  try {
+    await initDataSync();
+    await dataSync.initUserId();
+    const response = await fetch(`${dataSync.apiBaseUrl}/api/auth/token`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Bootstrap-Token': key
+      },
+      body: JSON.stringify({ user_id: dataSync.userId })
+    });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(result.detail || `绑定失败（HTTP ${response.status}）`);
+    if (!result.token) throw new Error('服务器没有返回访问令牌');
+
+    await chrome.storage.local.set({ bootstrapToken: key, authToken: result.token });
+    dataSync._authToken = result.token;
+    clearAuthTokenCache();
+    _connectionCache = { result: null, diag: null, time: 0 };
+    setServerAuthStatus('已绑定访问令牌，后续同步将使用该令牌', 'success');
+    log('服务器访问令牌绑定成功');
+  } catch (error) {
+    setServerAuthStatus(error.message || '绑定失败', 'danger');
+    log(`绑定服务器访问令牌失败：${error.message || error}`);
+  } finally {
+    setButtonBusy(button, false);
+  }
 }
 
 // ==================== 分类纠错 ====================
@@ -2878,6 +2939,7 @@ document.getElementById('timelineViewTabs')?.addEventListener('click', (e) => {
 });
 document.getElementById('syncBtn').addEventListener('click', syncNow); document.getElementById('aiBtn').addEventListener('click', runAIAnalysis); document.getElementById('createRuleBtn').addEventListener('click', () => openRuleEditor()); document.getElementById('refreshRulesBtn').addEventListener('click', loadRules); document.getElementById('resetApiBtn').addEventListener('click', resetApiBaseUrl); document.getElementById('testApiBtn').addEventListener('click', testApiConnection); document.getElementById('exportJsonBtn').addEventListener('click', exportJson); document.getElementById('exportCsvBtn').addEventListener('click', exportCsv); document.getElementById('exportCloudBtn').addEventListener('click', exportCloudData); document.getElementById('shareCardBtn').addEventListener('click', generateShareCard); document.getElementById('clearLocalBtn').addEventListener('click', clearLocalData); initImport(); document.getElementById('compareBtn').addEventListener('click', runComparison); document.getElementById('focusStartBtn').addEventListener('click', showFocusDurationPicker); document.getElementById('sidebarToggleBtn').addEventListener('click', toggleSidebar); document.getElementById('reportTypeFilter').addEventListener('change', () => loadReports()); document.getElementById('leaderboardJoinBtn').addEventListener('click', joinLeaderboard); document.getElementById('leaderboardRefreshBtn').addEventListener('click', loadLeaderboard); document.getElementById('leaderboardSort').addEventListener('change', loadLeaderboard);
 document.getElementById('themeToggleBtn').addEventListener('click', cycleTheme);
+document.getElementById('bindServerAuthBtn')?.addEventListener('click', bindServerAccess);
 // 站点详情：事件委托
 document.getElementById('domainList')?.addEventListener('click', (e) => {
   const el = e.target.closest('[data-detail-domain]');

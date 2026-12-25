@@ -59,7 +59,12 @@ if not exist "%~dp0.env" (
     findstr /B /C:"AI_MODEL=deepseek-chat" /C:"AI_MODEL=deepseek-reasoner" "%~dp0.env" >nul 2>&1
     if not errorlevel 1 (
         echo [WARN] AI_MODEL 是已停用的模型（2026-07-24 停用），调用会失败并回退到规则分析
-        echo    修复^> 把 .env 里的 AI_MODEL 改为 deepseek-v4-flash
+        echo    修复^> 把 .env 里的 AI_MODEL 改为 deepseek-flash
+    )
+    findstr /B /R "^AUTH_BOOTSTRAP_TOKEN=." "%~dp0.env" >nul 2>&1
+    if errorlevel 1 (
+        echo [WARN] AUTH_BOOTSTRAP_TOKEN 未配置或为空：扩展无法领取访问令牌
+        echo    修复^> 生成至少 32 字符随机密钥写入 .env 的 AUTH_BOOTSTRAP_TOKEN
     )
 )
 

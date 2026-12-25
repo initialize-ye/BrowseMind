@@ -20,7 +20,7 @@ print(f"AI_API_KEY: {'[OK] 已配置' if ai_api_key else '[FAIL] 未配置'}")
 if ai_api_key:
     print(f"  密钥前缀: {ai_api_key[:10]}...")
 
-print(f"AI_MODEL: {ai_model or '[未设置] 使用默认 deepseek-chat'}")
+print(f"AI_MODEL: {ai_model or '[未设置] 使用默认 deepseek-flash'}")
 print("AI 服务: DeepSeek（固定）")
 
 print("=" * 50)

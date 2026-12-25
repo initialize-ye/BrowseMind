@@ -236,7 +236,8 @@ def _mask(v):
 
 EXT_ID_RE = re.compile(r'^[a-p]{32}$')
 DEPRECATED_MODELS = ('deepseek-chat', 'deepseek-reasoner')
-VALID_MODELS = ('deepseek-v4-flash', 'deepseek-v4-pro')
+LEGACY_MODELS = ('deepseek-v4-flash',)
+VALID_MODELS = ('deepseek-flash', 'deepseek-v4-pro')
 
 
 def check_config():
@@ -280,6 +281,20 @@ def check_config():
     else:
         ok('AI_API_KEY 已配置', f"值: {_mask(key)}（已掩码）")
 
+    # --- AUTH_BOOTSTRAP_TOKEN ---
+    bootstrap = (env.get('AUTH_BOOTSTRAP_TOKEN') or '').strip()
+    if not bootstrap:
+        fail('AUTH_BOOTSTRAP_TOKEN 未配置',
+             "后果：扩展无法领取访问令牌，/api/auth/token 会返回 503；新的扩展安装无法同步。",
+             f"在服务器执行 python -c \"import secrets; print(secrets.token_urlsafe(32))\"，\n"
+             f"把结果写入 {ENV_FILE} 的 AUTH_BOOTSTRAP_TOKEN=...，重启服务后在仪表盘绑定")
+    elif len(bootstrap) < 32:
+        warn('AUTH_BOOTSTRAP_TOKEN 过短',
+             f"当前长度 {len(bootstrap)}，建议至少 32 字符。",
+             f"重新生成一个随机密钥并更新 {ENV_FILE} 与扩展设置")
+    else:
+        ok('AUTH_BOOTSTRAP_TOKEN 已配置', f"值: {_mask(bootstrap)}（已掩码）")
+
     # --- AI_PROVIDER ---
     provider = (env.get('AI_PROVIDER') or 'deepseek').strip().lower()
     if provider != 'deepseek':
@@ -292,15 +307,19 @@ def check_config():
     # --- AI_MODEL ---
     model = (env.get('AI_MODEL') or '').strip()
     if not model:
-        ok('AI_MODEL', '未显式配置，使用默认 deepseek-v4-flash')
+        ok('AI_MODEL', '未显式配置，使用默认 deepseek-flash')
     elif model in DEPRECATED_MODELS:
         fail(f'AI_MODEL={model} 已于 2026-07-24 停用',
              "调用会失败并回退到规则分析。",
-             f"把 {ENV_FILE} 里的 AI_MODEL 改为 deepseek-v4-flash（或 deepseek-v4-pro）")
+             f"把 {ENV_FILE} 里的 AI_MODEL 改为 deepseek-flash（或 deepseek-v4-pro）")
+    elif model in LEGACY_MODELS:
+        warn(f'AI_MODEL={model} 是旧的临时兼容别名',
+             "官方当前模型 ID 为 deepseek-flash；旧别名只被暂时路由。",
+             f"把 {ENV_FILE} 里的 AI_MODEL 改为 deepseek-flash")
     elif model not in VALID_MODELS:
         warn(f'AI_MODEL={model} 不是当前有效模型名',
              f"可用: {', '.join(VALID_MODELS)}",
-             f"把 {ENV_FILE} 里的 AI_MODEL 改为 deepseek-v4-flash")
+             f"把 {ENV_FILE} 里的 AI_MODEL 改为 deepseek-flash")
     else:
         ok('AI_MODEL', model)
 
@@ -323,6 +342,21 @@ def check_config():
                  f"把 {ENV_FILE} 里的 REQUIRE_HTTPS 改为 false，或删除该行并设 ENV=development")
         else:
             ok('REQUIRE_HTTPS', 'false（不强制 HTTPS）')
+
+    read_auth_raw = env.get('REQUIRE_TOKEN_FOR_READ')
+    if read_auth_raw is None or read_auth_raw.strip() == '':
+        effective_read_auth = is_prod
+        ok('REQUIRE_TOKEN_FOR_READ',
+           f"未显式配置 → 实际生效: {effective_read_auth}"
+           + ('（生产默认强制读鉴权）' if is_prod else '（开发默认允许匿名只读）'))
+    else:
+        effective_read_auth = read_auth_raw.strip().lower() in ('1', 'true', 'yes', 'on')
+        if is_prod and not effective_read_auth:
+            warn('生产环境 REQUIRE_TOKEN_FOR_READ=false',
+                 '读接口仍允许匿名访问；知道 user_id 就能读取/导出数据。',
+                 f"在 {ENV_FILE} 设置 REQUIRE_TOKEN_FOR_READ=true，并确认扩展已绑定访问令牌")
+        else:
+            ok('REQUIRE_TOKEN_FOR_READ', str(effective_read_auth).lower())
 
     # --- CORS ---
     ext_ids_raw = env.get('ALLOWED_EXTENSION_IDS', '')

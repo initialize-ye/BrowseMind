@@ -152,9 +152,9 @@ class UserGoal(Base):
 class UserToken(Base):
     """用户认证 Token
 
-    token 来源有两种：
-    - source='server'：由 /api/auth/token 服务端签发（secrets.token_urlsafe(32)，高熵）
-    - source='client'：老客户端自行生成后首次写入时自动注册（向后兼容路径）
+    token 来源：
+    - source='server'：由 /api/auth/token 校验接入密钥后签发（高熵）
+    - source='client'：旧版本留下的已绑定 token（仅作历史兼容，不再新增）
 
     revoked=1 表示该 token 已被吊销，认证中间件会直接拒绝。
     """
@@ -166,7 +166,7 @@ class UserToken(Base):
     id = Column(Integer, primary_key=True, autoincrement=True)
     token = Column(String(64), unique=True, nullable=False, index=True)
     user_id = Column(String(100), nullable=False, index=True)
-    # token 来源：server=服务端签发，client=客户端自报（兼容存量安装）
+    # token 来源：server=服务端签发，client=历史遗留的客户端自报 token
     source = Column(String(16), nullable=False, default='client', server_default='client')
     # 是否已吊销（0=有效，1=已吊销）
     revoked = Column(Integer, nullable=False, default=0, server_default='0')

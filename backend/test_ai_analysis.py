@@ -4,6 +4,7 @@ BrowseMind AI 分析功能端到端测试
 
 import requests
 import json
+import os
 from datetime import datetime, timedelta
 
 # 配置
@@ -11,6 +12,26 @@ API_BASE_URL = "http://localhost:8000"  # 本地测试
 # API_BASE_URL = "http://119.29.55.112:8000"  # 服务器测试
 
 USER_ID = "test_user_001"
+_AUTH_TOKEN = None
+
+
+def get_auth_headers():
+    """用服务端接入密钥换取访问令牌（手工脚本，正式回归请跑 test_unit.py）。"""
+    global _AUTH_TOKEN
+    if _AUTH_TOKEN:
+        return {"X-Auth-Token": _AUTH_TOKEN}
+    bootstrap = os.getenv("AUTH_BOOTSTRAP_TOKEN", "").strip()
+    if not bootstrap:
+        raise RuntimeError("运行前请设置 AUTH_BOOTSTRAP_TOKEN（与服务端 .env 一致）")
+    response = requests.post(
+        f"{API_BASE_URL}/api/auth/token",
+        json={"user_id": USER_ID},
+        headers={"X-Bootstrap-Token": bootstrap},
+        timeout=10,
+    )
+    response.raise_for_status()
+    _AUTH_TOKEN = response.json()["token"]
+    return {"X-Auth-Token": _AUTH_TOKEN}
 
 
 def test_api_health():
@@ -86,7 +107,7 @@ def test_upload_data():
     }
 
     try:
-        response = requests.post(f"{API_BASE_URL}/api/upload", json=payload)
+        response = requests.post(f"{API_BASE_URL}/api/upload", json=payload, headers=get_auth_headers())
         print(f"状态码: {response.status_code}")
         result = response.json()
         print(f"响应: {json.dumps(result, ensure_ascii=False, indent=2)}")
@@ -105,7 +126,7 @@ def test_get_analysis():
     print("=" * 50)
 
     try:
-        response = requests.get(f"{API_BASE_URL}/api/analysis/{USER_ID}?days=7")
+        response = requests.get(f"{API_BASE_URL}/api/analysis/{USER_ID}?days=7", headers=get_auth_headers())
         print(f"状态码: {response.status_code}")
         result = response.json()
         print(f"总访问: {result['total_visits']}")
@@ -129,7 +150,7 @@ def test_ai_analysis():
     print("=" * 50)
 
     try:
-        response = requests.post(f"{API_BASE_URL}/api/ai-analysis/{USER_ID}?days=7")
+        response = requests.post(f"{API_BASE_URL}/api/ai-analysis/{USER_ID}?days=7", headers=get_auth_headers())
         print(f"状态码: {response.status_code}")
 
         if response.status_code == 200:
@@ -161,7 +182,7 @@ def test_get_reports():
     print("=" * 50)
 
     try:
-        response = requests.get(f"{API_BASE_URL}/api/reports/{USER_ID}?limit=5")
+        response = requests.get(f"{API_BASE_URL}/api/reports/{USER_ID}?limit=5", headers=get_auth_headers())
         print(f"状态码: {response.status_code}")
         reports = response.json()
         print(f"历史报告数量: {len(reports)}")

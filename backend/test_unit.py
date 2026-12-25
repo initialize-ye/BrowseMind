@@ -20,6 +20,9 @@ from database import Base, BrowsingRecord, UserGoal, UserToken, UserSettings, Us
 from main import app
 
 
+TEST_BOOTSTRAP_TOKEN = "unit-test-bootstrap-token-0123456789abcdef"
+
+
 # ==================== Fixtures ====================
 
 @pytest.fixture(scope="function")
@@ -87,6 +90,15 @@ def disable_rate_limiter():
     limiter.enabled = was_enabled
 
 
+@pytest.fixture(scope="function", autouse=True)
+def configure_auth(monkeypatch):
+    """隔离本机 .env，并用测试接入密钥配置签发端点。"""
+    import main as main_mod
+    monkeypatch.setattr(main_mod, "AUTH_BOOTSTRAP_TOKEN", TEST_BOOTSTRAP_TOKEN)
+    monkeypatch.setattr(main_mod, "REQUIRE_TOKEN_FOR_READ", False)
+    monkeypatch.setattr(main_mod, "REQUIRE_HTTPS", False)
+
+
 @pytest.fixture
 def client():
     """创建测试客户端"""
@@ -95,8 +107,34 @@ def client():
 
 
 @pytest.fixture
-def auth_headers():
+def auth_headers(db_session_factory):
+    """预置一个已绑定到 test_user_001 的有效 token（不再走自动注册）。"""
+    db = db_session_factory()
+    try:
+        db.add(UserToken(token="test-token-123", user_id="test_user_001", source="test"))
+        db.commit()
+    finally:
+        db.close()
     return {"X-Auth-Token": "test-token-123"}
+
+
+@pytest.fixture
+def bootstrap_headers():
+    return {"X-Bootstrap-Token": TEST_BOOTSTRAP_TOKEN}
+
+
+@pytest.fixture
+def issue_token(client, bootstrap_headers):
+    """通过接入密钥为指定用户签发一个服务端 token。"""
+    def _issue(user_id):
+        resp = client.post(
+            "/api/auth/token",
+            json={"user_id": user_id},
+            headers=bootstrap_headers,
+        )
+        assert resp.status_code == 200, resp.text
+        return resp.json()["token"]
+    return _issue
 
 
 @pytest.fixture
@@ -377,8 +415,8 @@ class TestLeaderboard:
         }, headers=auth_headers)
         resp = client.get("/api/leaderboard")
         assert resp.status_code == 200
-        entries = resp.json()
-        assert len(entries) >= 1
+        entries = resp.json()["entries"]
+        assert len(entries) == 1
 
     def test_opt_out(self, client, auth_headers, test_user_id):
         client.post(f"/api/leaderboard/{test_user_id}", json={
@@ -387,13 +425,15 @@ class TestLeaderboard:
         resp = client.delete(f"/api/leaderboard/{test_user_id}", headers=auth_headers)
         assert resp.status_code == 200
 
-    def test_leaderboard_anonymity(self, client, auth_headers):
+    def test_leaderboard_anonymity(self, client, issue_token):
         for i in range(3):
-            client.post(f"/api/leaderboard/user_{i}", json={
+            resp = client.post(f"/api/leaderboard/user_{i}", json={
                 "display_name": f"用户{i}", "learning_duration": i * 1000, "total_duration": i * 2000
-            }, headers=auth_headers)
-        resp = client.get("/api/leaderboard")
-        for entry in resp.json():
+            }, headers={"X-Auth-Token": issue_token(f"user_{i}")})
+            assert resp.status_code == 200
+        entries = client.get("/api/leaderboard").json()["entries"]
+        assert len(entries) == 3
+        for entry in entries:
             assert "user_id" not in entry
 
 
@@ -423,15 +463,31 @@ class TestExport:
 # ==================== 认证中间件 ====================
 
 class TestAuth:
-    def test_token_auto_registration(self, client, test_user_id, sample_records):
-        headers = {"X-Auth-Token": "new-token-abc"}
-        resp = client.post("/api/upload", json={"user_id": test_user_id, "records": sample_records}, headers=headers)
-        assert resp.status_code == 200
+    def test_unregistered_token_is_rejected_without_registration(self, client, test_user_id, sample_records):
+        """客户端不能再用任意自报 token 完成首次绑定。"""
+        headers = {"X-Auth-Token": "unregistered-token-abc"}
+        resp = client.post(
+            "/api/upload",
+            json={"user_id": test_user_id, "records": sample_records},
+            headers=headers,
+        )
+        assert resp.status_code == 401
+        # 确认没有被静默注册：“再次请求仍然 401”而不是第二次就成功。
+        again = client.post(
+            "/api/upload",
+            json={"user_id": test_user_id, "records": sample_records},
+            headers=headers,
+        )
+        assert again.status_code == 401
 
-    def test_token_reuse(self, client, test_user_id, sample_records):
-        headers = {"X-Auth-Token": "reuse-token"}
-        client.post("/api/upload", json={"user_id": test_user_id, "records": sample_records}, headers=headers)
-        resp = client.post("/api/upload", json={"user_id": test_user_id, "records": sample_records}, headers=headers)
+    def test_token_reuse(self, client, test_user_id, sample_records, issue_token):
+        headers = {"X-Auth-Token": issue_token(test_user_id)}
+        assert client.post(
+            "/api/upload", json={"user_id": test_user_id, "records": sample_records}, headers=headers
+        ).status_code == 200
+        resp = client.post(
+            "/api/upload", json={"user_id": test_user_id, "records": sample_records}, headers=headers
+        )
         assert resp.status_code == 200
 
     def test_get_no_auth_required(self, client, test_user_id):
@@ -443,30 +499,43 @@ class TestAuth:
         resp = client.post("/api/upload", json={"user_id": test_user_id, "records": sample_records})
         assert resp.status_code == 401
 
-    def test_token_cannot_write_other_user(self, client, test_user_id, sample_records):
+    def test_token_cannot_write_other_user(self, client, test_user_id, sample_records, issue_token):
         """用 A 的 token 向 B 写入数据应被拒绝（403）"""
-        headers = {"X-Auth-Token": "token-of-A"}
-        # token-of-A 首次绑定到 test_user_id
-        client.post("/api/upload", json={"user_id": test_user_id, "records": sample_records}, headers=headers)
-        # 用同一 token 写另一个用户 -> 越权
+        headers = {"X-Auth-Token": issue_token(test_user_id)}
         resp = client.post("/api/upload", json={"user_id": "victim_user", "records": sample_records}, headers=headers)
         assert resp.status_code == 403
 
-    def test_token_cannot_read_other_user(self, client, test_user_id, sample_records):
+    def test_token_cannot_read_other_user(self, client, test_user_id, sample_records, issue_token):
         """用 A 的 token 读取 B 的数据应被拒绝（403）"""
-        headers = {"X-Auth-Token": "token-of-A"}
+        headers = {"X-Auth-Token": issue_token(test_user_id)}
         client.post("/api/upload", json={"user_id": test_user_id, "records": sample_records}, headers=headers)
-        # 带 token 访问另一个用户的记录
         resp = client.get("/api/records/victim_user", headers=headers)
         assert resp.status_code == 403
 
-    def test_token_can_access_own_user(self, client, test_user_id, sample_records):
+    def test_token_can_access_own_user(self, client, test_user_id, sample_records, issue_token):
         """token 可正常访问自己绑定的用户（回归保护）"""
-        headers = {"X-Auth-Token": "token-of-A"}
-        client.post("/api/upload", json={"user_id": test_user_id, "records": sample_records}, headers=headers)
+        headers = {"X-Auth-Token": issue_token(test_user_id)}
+        assert client.post(
+            "/api/upload", json={"user_id": test_user_id, "records": sample_records}, headers=headers
+        ).status_code == 200
         resp = client.get(f"/api/records/{test_user_id}", headers=headers)
         assert resp.status_code == 200
         assert len(resp.json()) == 3
+
+    def test_invalid_token_rejected_even_on_public_read(self, client, test_user_id):
+        """显式带了无效 token 时返回 401，避免静默当成匿名请求。"""
+        resp = client.get(f"/api/records/{test_user_id}", headers={"X-Auth-Token": "bogus-token"})
+        assert resp.status_code == 401
+
+    def test_upload_body_user_must_match_token(self, client, test_user_id, sample_records, issue_token):
+        """上传接口的 user_id 在 body 里，路由内部仍必须校验归属。"""
+        headers = {"X-Auth-Token": issue_token("upload_owner")}
+        resp = client.post(
+            "/api/upload",
+            json={"user_id": "somebody_else", "records": sample_records},
+            headers=headers,
+        )
+        assert resp.status_code == 403
 
 
 # ==================== 高级分析 API ====================
@@ -550,13 +619,13 @@ class TestEdgeCases:
         resp = client.post("/api/upload", json={"user_id": test_user_id, "records": records}, headers=auth_headers)
         assert resp.status_code == 200
 
-    def test_concurrent_uploads_different_users(self, client, sample_records):
+    def test_concurrent_uploads_different_users(self, client, sample_records, issue_token):
         """不同用户（各自 token）并发上传应互不干扰"""
         for i in range(5):
-            # 每个用户使用自己绑定的 token（token 与 user_id 一一对应）
-            headers = {"X-Auth-Token": f"token-concurrent-{i}"}
+            user_id = f"concurrent_user_{i}"
+            headers = {"X-Auth-Token": issue_token(user_id)}
             resp = client.post("/api/upload", json={
-                "user_id": f"concurrent_user_{i}", "records": sample_records
+                "user_id": user_id, "records": sample_records
             }, headers=headers)
             assert resp.status_code == 200
 
@@ -1002,7 +1071,7 @@ class TestAIAnalyzer:
         monkeypatch.delenv("AI_MODEL", raising=False)  # 隔离本机 .env，避免真实配置干扰
         analyzer = AIAnalyzer(api_key="test")
         assert "deepseek.com" in str(analyzer.client.base_url)
-        assert analyzer.model == "deepseek-v4-flash"
+        assert analyzer.model == "deepseek-flash"
 
     def test_model_overridable_via_env(self, monkeypatch):
         """AI_MODEL 环境变量可切换模型（deepseek-reasoner）"""
@@ -1013,8 +1082,8 @@ class TestAIAnalyzer:
     def test_explicit_model_arg_wins(self, monkeypatch):
         """显式传入 model 优先于环境变量"""
         monkeypatch.setenv("AI_MODEL", "deepseek-v4-pro")
-        analyzer = AIAnalyzer(api_key="test", model="deepseek-v4-flash")
-        assert analyzer.model == "deepseek-v4-flash"
+        analyzer = AIAnalyzer(api_key="test", model="deepseek-flash")
+        assert analyzer.model == "deepseek-flash"
 
 
 # ==================== 健康检查 ====================
@@ -1043,8 +1112,8 @@ class TestHealth:
 # ==================== 服务端签发 token ====================
 
 class TestAuthToken:
-    def test_issue_token(self, client):
-        resp = client.post("/api/auth/token", json={"user_id": "new_user_1"})
+    def test_issue_token(self, client, bootstrap_headers):
+        resp = client.post("/api/auth/token", json={"user_id": "new_user_1"}, headers=bootstrap_headers)
         assert resp.status_code == 200
         data = resp.json()
         assert data["user_id"] == "new_user_1"
@@ -1052,12 +1121,31 @@ class TestAuthToken:
         # secrets.token_urlsafe(32) -> 43 字符高熵 token
         assert len(data["token"]) >= 40
 
-    def test_issue_token_missing_user_id(self, client):
-        resp = client.post("/api/auth/token", json={})
+    def test_issue_token_requires_bootstrap(self, client):
+        """仅凭 user_id 不能再匿名领取访问令牌。"""
+        resp = client.post("/api/auth/token", json={"user_id": "new_user_1"})
+        assert resp.status_code == 401
+
+    def test_issue_token_rejects_wrong_bootstrap(self, client):
+        resp = client.post(
+            "/api/auth/token",
+            json={"user_id": "new_user_1"},
+            headers={"X-Bootstrap-Token": "wrong-bootstrap-token"},
+        )
+        assert resp.status_code == 401
+
+    def test_issue_token_unavailable_without_server_config(self, client, bootstrap_headers, monkeypatch):
+        import main as main_mod
+        monkeypatch.setattr(main_mod, "AUTH_BOOTSTRAP_TOKEN", "")
+        resp = client.post("/api/auth/token", json={"user_id": "new_user_1"}, headers=bootstrap_headers)
+        assert resp.status_code == 503
+
+    def test_issue_token_missing_user_id(self, client, bootstrap_headers):
+        resp = client.post("/api/auth/token", json={}, headers=bootstrap_headers)
         assert resp.status_code == 400
 
-    def test_issued_token_is_bound_and_usable(self, client, sample_records):
-        token = client.post("/api/auth/token", json={"user_id": "bound_user"}).json()["token"]
+    def test_issued_token_is_bound_and_usable(self, client, sample_records, issue_token):
+        token = issue_token("bound_user")
         headers = {"X-Auth-Token": token}
         # 写自己的数据 OK
         assert client.post(
@@ -1068,30 +1156,21 @@ class TestAuthToken:
             "/api/upload", json={"user_id": "other_user", "records": sample_records}, headers=headers
         ).status_code == 403
 
-    def test_token_rotation_requires_same_user(self, client):
-        token = client.post("/api/auth/token", json={"user_id": "rot_user"}).json()["token"]
+    def test_token_rotation_requires_same_user(self, client, issue_token):
+        token = issue_token("rot_user")
         headers = {"X-Auth-Token": token}
         # 同用户轮换 OK
         assert client.post("/api/auth/token", json={"user_id": "rot_user"}, headers=headers).status_code == 200
         # 跨用户签发被拒
         assert client.post("/api/auth/token", json={"user_id": "someone_else"}, headers=headers).status_code == 403
 
-    def test_tokens_are_unique(self, client):
-        t1 = client.post("/api/auth/token", json={"user_id": "u_uniq"}).json()["token"]
-        t2 = client.post("/api/auth/token", json={"user_id": "u_uniq"}).json()["token"]
+    def test_tokens_are_unique(self, client, bootstrap_headers):
+        t1 = client.post("/api/auth/token", json={"user_id": "u_uniq"}, headers=bootstrap_headers).json()["token"]
+        t2 = client.post("/api/auth/token", json={"user_id": "u_uniq"}, headers=bootstrap_headers).json()["token"]
         assert t1 != t2
 
-    def test_legacy_client_token_still_works(self, client, test_user_id, sample_records):
-        """向后兼容：客户端自报 token 的首次自动注册路径必须继续可用"""
-        resp = client.post(
-            "/api/upload",
-            json={"user_id": test_user_id, "records": sample_records},
-            headers={"X-Auth-Token": "legacy-self-generated-token"}
-        )
-        assert resp.status_code == 200
-
-    def test_revoke_token(self, client, test_user_id, sample_records):
-        token = client.post("/api/auth/token", json={"user_id": "revoke_user"}).json()["token"]
+    def test_revoke_token(self, client, test_user_id, sample_records, issue_token):
+        token = issue_token("revoke_user")
         headers = {"X-Auth-Token": token}
         client.post("/api/upload", json={"user_id": "revoke_user", "records": sample_records}, headers=headers)
         resp = client.post("/api/auth/revoke", json={}, headers=headers)
@@ -1103,9 +1182,9 @@ class TestAuthToken:
     def test_revoke_requires_token(self, client):
         assert client.post("/api/auth/revoke", json={}).status_code == 401
 
-    def test_revoke_other_users_token_forbidden(self, client):
-        t_a = client.post("/api/auth/token", json={"user_id": "user_a"}).json()["token"]
-        t_b = client.post("/api/auth/token", json={"user_id": "user_b"}).json()["token"]
+    def test_revoke_other_users_token_forbidden(self, client, issue_token):
+        t_a = issue_token("user_a")
+        t_b = issue_token("user_b")
         resp = client.post("/api/auth/revoke", json={"token": t_a}, headers={"X-Auth-Token": t_b})
         assert resp.status_code == 404
         # A 的 token 仍然可用
@@ -1115,8 +1194,8 @@ class TestAuthToken:
 # ==================== 导出完整性 ====================
 
 class TestExportCompleteness:
-    def test_export_covers_all_data_types(self, client, sample_records):
-        token = client.post("/api/auth/token", json={"user_id": "exp_user"}).json()["token"]
+    def test_export_covers_all_data_types(self, client, sample_records, issue_token):
+        token = issue_token("exp_user")
         headers = {"X-Auth-Token": token}
         client.post("/api/upload", json={"user_id": "exp_user", "records": sample_records}, headers=headers)
         client.put("/api/settings/exp_user", json={"theme": "dark"}, headers=headers)
@@ -1145,24 +1224,24 @@ class TestExportCompleteness:
 # ==================== HTTPS 强制 ====================
 
 class TestHTTPSEnforcement:
-    def test_http_write_rejected_when_required(self, client, test_user_id, sample_records):
+    def test_http_write_rejected_when_required(self, client, test_user_id, sample_records, auth_headers):
         import main as main_mod
         with patch.object(main_mod, 'REQUIRE_HTTPS', True):
             resp = client.post(
                 "/api/upload",
                 json={"user_id": test_user_id, "records": sample_records},
-                headers={"X-Auth-Token": "https-test", "X-Forwarded-Proto": "http"}
+                headers={**auth_headers, "X-Forwarded-Proto": "http"}
             )
         assert resp.status_code == 403
         assert "HTTPS" in resp.json()["detail"]
 
-    def test_https_write_allowed_when_required(self, client, test_user_id, sample_records):
+    def test_https_write_allowed_when_required(self, client, test_user_id, sample_records, auth_headers):
         import main as main_mod
         with patch.object(main_mod, 'REQUIRE_HTTPS', True):
             resp = client.post(
                 "/api/upload",
                 json={"user_id": test_user_id, "records": sample_records},
-                headers={"X-Auth-Token": "https-test-2", "X-Forwarded-Proto": "https"}
+                headers={**auth_headers, "X-Forwarded-Proto": "https"}
             )
         assert resp.status_code == 200
 
@@ -1185,24 +1264,24 @@ class TestHTTPSEnforcement:
             )
         assert resp.status_code == 200
 
-    def test_loopback_not_affected(self, client, test_user_id, sample_records):
+    def test_loopback_not_affected(self, client, test_user_id, sample_records, auth_headers):
         """本机回环直连（无代理头）不应被误伤"""
         import main as main_mod
         with patch.object(main_mod, 'REQUIRE_HTTPS', True):
             resp = client.post(
                 "/api/upload",
                 json={"user_id": test_user_id, "records": sample_records},
-                headers={"X-Auth-Token": "loopback-token"}
+                headers=auth_headers
             )
         assert resp.status_code == 200
 
-    def test_disabled_by_default_in_dev(self, client, test_user_id, sample_records):
+    def test_disabled_by_default_in_dev(self, client, test_user_id, sample_records, auth_headers):
         import main as main_mod
         assert main_mod.REQUIRE_HTTPS is False
         resp = client.post(
             "/api/upload",
             json={"user_id": test_user_id, "records": sample_records},
-            headers={"X-Auth-Token": "dev-token", "X-Forwarded-Proto": "http"}
+            headers={**auth_headers, "X-Forwarded-Proto": "http"}
         )
         assert resp.status_code == 200
 
@@ -1213,16 +1292,32 @@ class TestHTTPSEnforcement:
         assert resp.status_code == 200
         assert "max-age" in resp.headers.get("strict-transport-security", "")
 
-    def test_multi_hop_forwarded_proto(self, client, test_user_id, sample_records):
+    def test_multi_hop_forwarded_proto(self, client, test_user_id, sample_records, auth_headers):
         """多级代理：X-Forwarded-Proto 可能形如 'https,http'，取第一个值"""
         import main as main_mod
         with patch.object(main_mod, 'REQUIRE_HTTPS', True):
             resp = client.post(
                 "/api/upload",
                 json={"user_id": test_user_id, "records": sample_records},
-                headers={"X-Auth-Token": "hop-token", "X-Forwarded-Proto": "https, http"}
+                headers={**auth_headers, "X-Forwarded-Proto": "https, http"}
             )
         assert resp.status_code == 200
+
+    def test_untrusted_client_cannot_spoof_forwarded_proto(self):
+        """公网直连客户端自带 X-Forwarded-Proto: https 不能绕过 HTTPS 强制。"""
+        import main as main_mod
+        from starlette.requests import Request
+        base_scope = {
+            "type": "http", "method": "POST", "scheme": "http",
+            "path": "/api/upload", "raw_path": b"/api/upload", "query_string": b"",
+            "root_path": "", "http_version": "1.1",
+            "headers": [(b"x-forwarded-proto", b"https")],
+            "server": ("testserver", 80), "client": ("203.0.113.9", 50000),
+        }
+        assert main_mod._is_secure_request(Request(base_scope)) is False
+        # 同机反代（默认受信任）的转发头仍然生效
+        trusted_scope = {**base_scope, "client": ("127.0.0.1", 50000)}
+        assert main_mod._is_secure_request(Request(trusted_scope)) is True
 
 
 # ==================== CORS 白名单 ====================
@@ -1317,7 +1412,8 @@ class TestConfigValidation:
         import config
         monkeypatch.setenv('AI_API_KEY', 'x')
         monkeypatch.delenv('AI_PROVIDER', raising=False)  # 隔离本机 .env
-        monkeypatch.setenv('AI_MODEL', 'deepseek-v4-flash')
+        monkeypatch.setenv('AI_MODEL', 'deepseek-flash')
+        monkeypatch.setenv('AUTH_BOOTSTRAP_TOKEN', 'x' * 32)
         monkeypatch.setenv('ALLOWED_EXTENSION_IDS', 'abcdefghijklmnopabcdefghijklmnop')
         monkeypatch.setenv('ALLOWED_ORIGINS', 'https://browsemind.app')
         monkeypatch.setenv('REQUIRE_TOKEN_FOR_READ', 'true')
@@ -1339,7 +1435,7 @@ class TestConfigValidation:
         monkeypatch.delenv('AI_PROVIDER', raising=False)
         monkeypatch.setenv('AI_MODEL', 'gpt-4o-mini')
         warnings = config.validate_config()
-        assert any("AI_MODEL" in w and "deepseek-v4-flash" in w for w in warnings)
+        assert any("AI_MODEL" in w and "deepseek-flash" in w for w in warnings)
 
     def test_warns_on_deprecated_model_name(self, monkeypatch):
         """已于 2026-07-24 停用的旧模型名应给出迁移提示"""
@@ -1348,7 +1444,22 @@ class TestConfigValidation:
         monkeypatch.delenv('AI_PROVIDER', raising=False)
         monkeypatch.setenv('AI_MODEL', 'deepseek-chat')
         warnings = config.validate_config()
-        assert any("停用" in w and "deepseek-v4-flash" in w for w in warnings)
+        assert any("停用" in w and "deepseek-flash" in w for w in warnings)
+
+    def test_warns_on_legacy_model_alias(self, monkeypatch):
+        import config
+        monkeypatch.setenv('AI_API_KEY', 'x')
+        monkeypatch.delenv('AI_PROVIDER', raising=False)
+        monkeypatch.setenv('AI_MODEL', 'deepseek-v4-flash')
+        warnings = config.validate_config()
+        assert any("兼容别名" in w and "deepseek-flash" in w for w in warnings)
+
+    def test_warns_on_missing_bootstrap_token(self, monkeypatch):
+        import config
+        monkeypatch.setenv('AI_API_KEY', 'x')
+        monkeypatch.delenv('AUTH_BOOTSTRAP_TOKEN', raising=False)
+        warnings = config.validate_config()
+        assert any("AUTH_BOOTSTRAP_TOKEN" in w for w in warnings)
 
     def test_mask_token_never_leaks(self):
         import config
@@ -1363,9 +1474,9 @@ class TestConfigValidation:
         assert config.mask_token("ab") == "**"
         assert config.mask_token("") == "<empty>"
 
-    def test_token_not_printed_in_full(self, client, sample_records, capsys):
+    def test_token_not_printed_in_full(self, client, sample_records, capsys, issue_token):
         """日志中不得出现完整 token"""
-        token = client.post("/api/auth/token", json={"user_id": "log_user"}).json()["token"]
+        token = issue_token("log_user")
         client.post(
             "/api/upload",
             json={"user_id": "log_user", "records": sample_records},
@@ -1374,3 +1485,5 @@ class TestConfigValidation:
         captured = capsys.readouterr()
         assert token not in captured.out
         assert token not in captured.err
+        assert TEST_BOOTSTRAP_TOKEN not in captured.out
+        assert TEST_BOOTSTRAP_TOKEN not in captured.err

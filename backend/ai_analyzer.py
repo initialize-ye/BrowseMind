@@ -11,12 +11,14 @@ from config import logger
 
 # DeepSeek 官方 API 地址（OpenAI 兼容协议）
 DEEPSEEK_BASE_URL = "https://api.deepseek.com/v1"
-# 默认模型：deepseek-v4-flash（DeepSeek-V4 系列的性价比档）。
-# 注意：旧的 deepseek-chat / deepseek-reasoner 已于 2026-07-24 停用，不要再用作默认值。
-# 可用 AI_MODEL 覆盖为 deepseek-v4-pro（更强，适合复杂推理）或 deepseek-reasoner（已废弃）。
-DEEPSEEK_DEFAULT_MODEL = "deepseek-v4-flash"
+# 默认模型：deepseek-flash（DeepSeek-V4.1-Flash 系列，官方当前模型 ID）。
+# 旧的 deepseek-chat / deepseek-reasoner 已于 2026-07-24 停用；
+# deepseek-v4-flash 目前只是被官方临时路由的兼容别名，不应作为长期默认值。
+DEEPSEEK_DEFAULT_MODEL = "deepseek-flash"
 # 当前有效的模型名（用于配置校验告警）
-DEEPSEEK_VALID_MODELS = ("deepseek-v4-flash", "deepseek-v4-pro")
+DEEPSEEK_VALID_MODELS = ("deepseek-flash", "deepseek-v4-pro")
+# 官方暂时保留兼容路由的旧别名（会告警，但仍可用于过渡）
+DEEPSEEK_LEGACY_MODELS = ("deepseek-v4-flash",)
 
 
 class AIAnalyzer:
@@ -28,7 +30,7 @@ class AIAnalyzer:
 
         Args:
             api_key: DeepSeek API 密钥（默认取环境变量 AI_API_KEY）
-            model: 模型名称（可选，默认 deepseek-chat，可用 AI_MODEL 覆盖）
+            model: 模型名称（可选，默认 deepseek-flash，可用 AI_MODEL 覆盖）
         """
         self.api_key = api_key or os.getenv("AI_API_KEY")
 

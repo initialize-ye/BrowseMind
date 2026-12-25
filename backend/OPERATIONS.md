@@ -183,24 +183,32 @@ chmod 600 .env          # 里面有 API Key，别让其他用户读到
 
 ```ini
 AI_API_KEY=sk-你的DeepSeek密钥
+AUTH_BOOTSTRAP_TOKEN=用 secrets.token_urlsafe(32) 生成的随机值
 ENV=development
 ```
 
-就这两行。`ENV=development` 意味着：
+`ENV=development` 意味着：
 - **不强制 HTTPS**（直连 `http://IP:8000` 就能用）
 - CORS 放行任意 Chrome 扩展源
-- 读接口不强制 token
+- 读接口默认不强制 token（显式设置 `REQUIRE_TOKEN_FOR_READ=true` 可开启）
+
+启动服务后，打开扩展仪表盘 →「设置 → 服务器接入认证」，把同一个
+`AUTH_BOOTSTRAP_TOKEN` 填进去并点击“绑定访问令牌”。扩展会换取自己的
+`X-Auth-Token` 并保存在本机；之后同步、目标、设置等写操作都靠它鉴权。
+**不再支持客户端凭空自报 token 自动绑定。**
 
 ### 完整项说明
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
 | `AI_API_KEY` | 无 | **必填**。缺了 AI 分析和定时报告返回 500 |
-| `AI_MODEL` | `deepseek-v4-flash` | 可用 `deepseek-v4-flash` / `deepseek-v4-pro`。⚠️ `deepseek-chat`/`deepseek-reasoner` 已于 2026-07-24 停用 |
+| `AUTH_BOOTSTRAP_TOKEN` | 空 | **首次接入必填**。至少 32 字符的随机密钥；`/api/auth/token` 必须校验它才会签发扩展访问令牌 |
+| `AI_MODEL` | `deepseek-flash` | 可用 `deepseek-flash` / `deepseek-v4-pro`。⚠️ `deepseek-chat`/`deepseek-reasoner` 已停用；`deepseek-v4-flash` 只是临时兼容别名 |
 | `AI_PROVIDER` | `deepseek` | 固定 DeepSeek，**建议直接删掉这一行** |
 | `ENV` | `development` | `development` 宽松 / `production` 严格 |
 | `REQUIRE_HTTPS` | 跟随 ENV | `true` 时明文 HTTP 的写接口和 `/api/export` 返回 **403** |
-| `REQUIRE_TOKEN_FOR_READ` | `false` | `true` 时读接口也要 `X-Auth-Token` |
+| `REQUIRE_TOKEN_FOR_READ` | 开发 false / 生产 true | `true` 时读接口也要 `X-Auth-Token` |
+| `TRUSTED_PROXY_IPS` | `127.0.0.1,::1` | 仅信任这些反代地址发来的 `X-Forwarded-Proto`；反代在别的机器时填它的 IP/CIDR |
 | `ALLOWED_EXTENSION_IDS` | 空 | 32 位小写 a-p 的扩展 ID，逗号分隔 |
 | `ALLOWED_ORIGINS` | 空 | 额外允许的网页源 |
 | `DATA_RETENTION_DAYS` | `30` | 数据保留天数，每天 3 点自动清理 |
@@ -389,18 +397,20 @@ sudo systemctl restart browsemind    # 改完 .env 必须重启才生效
 
 | 报错信息 | 原因 | 修法 |
 |---|---|---|
-| `缺少认证 token（X-Auth-Token header）` | 请求没带 header | 扩展要带 `X-Auth-Token`；或先调 `/api/auth/token` 拿一个 |
-| `token 已失效，请重新获取` | token 被吊销 | 重新调 `/api/auth/token` |
-| `token 无效，请先通过 /api/auth/token 获取` | token 不在库里 | 同上 |
+| `缺少认证 token（X-Auth-Token header）` | 读鉴权已开启但请求没带 token，或扩展尚未绑定访问令牌 | 打开仪表盘「设置 → 服务器接入认证」，填写服务端 `AUTH_BOOTSTRAP_TOKEN` 并点击“绑定访问令牌” |
+| `token 无效或已失效，请在仪表盘…重新绑定` | token 被吊销或不在库里 | 用同一接入密钥重新绑定；旧 token 不会再被自动注册 |
+| `缺少或无效的服务端接入密钥（X-Bootstrap-Token）` | 扩展里填的接入密钥与服务端不一致 | 核对 `AUTH_BOOTSTRAP_TOKEN`，重启后端后重新绑定 |
+| `服务端未配置 AUTH_BOOTSTRAP_TOKEN...` → 这是 503 | 服务端还没配置接入密钥 | 在 `.env` 配置至少 32 字符的 `AUTH_BOOTSTRAP_TOKEN` 并重启服务 |
 | `token 与目标用户不匹配` → 这是 403 | 拿 A 的 token 访问 B 的数据 | 检查扩展里的 user_id |
 
 `REQUIRE_TOKEN_FOR_READ=true` 时，**读接口**也会要 token。
-自用想省事就保持 `false`。
+生产环境默认就是 `true`；开发环境不想处理 token 时可显式设为 `false`（写接口仍然要求 token）。
 
 ```bash
-# 手工拿一个 token 试试
+# 手工用服务端接入密钥领取一个 token（把占位符换成 .env 里的值）
 curl -X POST http://127.0.0.1:8000/api/auth/token \
   -H 'Content-Type: application/json' \
+  -H 'X-Bootstrap-Token: 你的AUTH_BOOTSTRAP_TOKEN' \
   -d '{"user_id":"test-user"}'
 ```
 
@@ -427,7 +437,7 @@ sudo journalctl -u browsemind | grep -i "配置校验"
 ```
 
 - `AI_API_KEY` 没配或还是 `your-...` → 填真实密钥
-- `AI_MODEL` 是 `deepseek-chat`/`deepseek-reasoner` → 已停用，改 `deepseek-v4-flash`
+- `AI_MODEL` 是 `deepseek-chat`/`deepseek-reasoner` → 已停用，改 `deepseek-flash`；`deepseek-v4-flash` 也建议改成 `deepseek-flash`
 - 配对了还 500 → 看日志里的具体异常（网络/额度/密钥失效）
 
 > 注意：AI 不可用时会**回退到规则分析**，浏览记录同步不受影响。
@@ -608,6 +618,8 @@ server {
 ENV=production
 REQUIRE_HTTPS=true
 REQUIRE_TOKEN_FOR_READ=true
+AUTH_BOOTSTRAP_TOKEN=你的随机接入密钥
+TRUSTED_PROXY_IPS=127.0.0.1,::1
 ALLOWED_EXTENSION_IDS=你的32位扩展ID
 ```
 
@@ -617,6 +629,8 @@ ALLOWED_EXTENSION_IDS=你的32位扩展ID
 - [ ] `ALLOWED_EXTENSION_IDS` 填了真实扩展 ID（生产模式默认拒绝所有扩展源）
 - [ ] `REQUIRE_TOKEN_FOR_READ=true` 前，确认所有客户端都带了 `X-Auth-Token`
       （否则老客户端的读请求会全变 401）
+- [ ] `AUTH_BOOTSTRAP_TOKEN` 已生成并只在服务器 `.env` 与扩展的接入设置中保存
+- [ ] 反向代理不在本机时，`TRUSTED_PROXY_IPS` 已填写代理内网地址（否则后端不信任 `X-Forwarded-Proto`）
 - [ ] 本机回环直连（`127.0.0.1`）不受 HTTPS 强制影响，健康检查照常可用
 - [ ] 证书自动续期：`sudo certbot renew --dry-run`
 
@@ -662,12 +676,19 @@ sudo systemctl restart browsemind
 > `ALTER TABLE`（重复执行会忽略 duplicate column）+ `CREATE INDEX IF NOT EXISTS`。
 > 启动一次服务就自动补齐，重复启动安全。
 
+> **安全升级提示**：旧版本可能通过匿名 `/api/auth/token` 或客户端自报 token
+> 写入过无法追溯来源的 token。若服务曾暴露在公网，升级后请先停止服务，把
+> `user_tokens.revoked` 全部置为 1（或清空 `user_tokens` 表），再重启服务，
+> 并在 Dashboard「设置 → 服务器接入认证」用 `AUTH_BOOTSTRAP_TOKEN` 重新绑定本机。
+> 否则旧 token 仍然有效。
+
 ### 跑测试
 
 ```bash
 cd backend
-python -m pytest test_unit.py -q --disable-warnings
-# 期望：128 passed
+python -m pip install -r requirements-dev.txt
+python -m pytest test_unit.py -q --timeout=30 -n 4
+# 期望：135 passed
 ```
 
 > ⚠️ 不要升级 `httpx` / `openai`（`requirements.txt` 已锁定版本），会破坏测试。
@@ -692,7 +713,7 @@ python -m pytest test_unit.py -q --disable-warnings
 ### doctor 能查什么
 
 1. **运行环境** — Python 版本、操作系统、工作目录是否 backend（防「空库」坑）、虚拟环境
-2. **配置 .env** — 文件存在/权限、`AI_API_KEY`（含占位符检测）、`AI_MODEL`（含停用模型检测）、
+2. **配置 .env** — 文件存在/权限、`AI_API_KEY`（含占位符检测）、`AI_MODEL`（含停用模型检测）、`AUTH_BOOTSTRAP_TOKEN`、
    `ENV`、`REQUIRE_HTTPS`（会提醒 403 风险）、CORS 白名单格式校验
 3. **依赖** — 10 个关键包能否 import、版本是否与 `requirements.txt` 一致、`pip check`
 4. **数据库** — 存在性、读写权限、完整性、**表/列/索引是否需要迁移**、数据量

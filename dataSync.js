@@ -173,6 +173,11 @@ export function formatDuration(seconds) {
 let _cachedAuthToken = null;
 let _authTokenTime = 0;
 const _AUTH_TOKEN_TTL = 60000; // 60 秒刷新一次
+export function clearAuthTokenCache() {
+  _cachedAuthToken = null;
+  _authTokenTime = 0;
+}
+
 export async function authFetch(url, options = {}) {
   if (!_cachedAuthToken || Date.now() - _authTokenTime > _AUTH_TOKEN_TTL) {
     const { authToken } = await chrome.storage.local.get('authToken');
@@ -241,7 +246,7 @@ const DIAGNOSIS_TEMPLATES = {
   AUTH_FAILED: {
     title: '服务器要求身份验证',
     detail: '服务器拒绝了请求，因为访问令牌缺失或已失效。',
-    suggestion: '请在「插件设置」里重新填写访问令牌；如果服务器开启了 REQUIRE_TOKEN_FOR_READ，所有读取接口都必须带有效令牌。'
+    suggestion: '请打开仪表盘「设置 → 服务器接入认证」，填写服务端 .env 中的 AUTH_BOOTSTRAP_TOKEN，然后点击“绑定访问令牌”。'
   },
   HTTPS_REQUIRED: {
     title: '服务器要求使用加密连接（HTTPS）',
@@ -1074,9 +1079,4 @@ export class DataSync {
     await chrome.storage.local.set({ rulesSyncTime: Date.now() });
     return { action: 'push', message: '已推送本地规则到云端' };
   }
-}
-
-// 导出模块
-if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { DataSync, getPreferences, escapeHtml, validateBrowsingData, compressRecords, decompressRecords, fetchWithRetry, formatDuration, authFetch, DEFAULT_API_BASE_URL, DEFAULT_PREFERENCES, normalizeApiBaseUrl, isInsecureApiBaseUrl, DIAGNOSIS_TIMEOUT_MS, DIAGNOSIS_PROBE_TIMEOUT_MS, buildDiagnosis, classifyHttpStatus, classifyFetchError, classifyErrorMessage, diagnoseConnection, formatDiagnosisText, renderDiagnosisHtml, describeSyncFailure, AUTO_SYNC_BACKOFF_BASE_MS, AUTO_SYNC_BACKOFF_MAX_MS, computeBackoffDelay, recordAutoSyncFailure, clearAutoSyncFailure, shouldAutoSyncNow };
 }

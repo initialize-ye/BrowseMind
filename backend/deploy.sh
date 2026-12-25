@@ -104,7 +104,7 @@ if [ ! -f "$SCRIPT_DIR/.env" ]; then
         : > "$SCRIPT_DIR/.env"
         warn "已创建空 .env，请手动填写"
     fi
-    echo -e "${YELLOW}   ⚠️  必须做：编辑 .env 填入 AI_API_KEY，否则 AI 分析与定时报告返回 500${NC}"
+    echo -e "${YELLOW}   ⚠️  必须做：编辑 .env 填入 AI_API_KEY 和 AUTH_BOOTSTRAP_TOKEN${NC}"
     echo "      nano $SCRIPT_DIR/.env"
 else
     ok ".env 已存在"
@@ -113,7 +113,11 @@ else
         echo "      修复> nano $SCRIPT_DIR/.env"
     fi
     if grep -qE '^[[:space:]]*AI_MODEL[[:space:]]*=[[:space:]]*(deepseek-chat|deepseek-reasoner)' "$SCRIPT_DIR/.env" 2>/dev/null; then
-        warn "AI_MODEL 是已停用模型（2026-07-24），请改为 deepseek-v4-flash"
+        warn "AI_MODEL 是已停用模型（2026-07-24），请改为 deepseek-flash"
+    fi
+    if ! grep -qE '^[[:space:]]*AUTH_BOOTSTRAP_TOKEN[[:space:]]*=[[:space:]]*[^[:space:]]+' "$SCRIPT_DIR/.env" 2>/dev/null; then
+        warn "AUTH_BOOTSTRAP_TOKEN 未配置：扩展无法领取访问令牌（/api/auth/token 返回 503）"
+        echo "      修复> 生成至少 32 字符的随机密钥，写入 .env 的 AUTH_BOOTSTRAP_TOKEN，重启服务"
     fi
 fi
 chmod 600 "$SCRIPT_DIR/.env" 2>/dev/null || true

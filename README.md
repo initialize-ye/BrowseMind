@@ -2,9 +2,15 @@
 
 一个智能的 Chrome 浏览行为分析插件，帮助你了解时间都花在哪里了。
 
-![Version](https://img.shields.io/badge/version-1.2.0-blue)
+![Version](https://img.shields.io/badge/version-1.3.0-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 ![Chrome](https://img.shields.io/badge/chrome-extension-orange)
+
+## 📦 环境要求
+
+- Chrome 111+
+- Node.js 18+ 与 npm（扩展必须先构建再加载）
+- 后端推荐 Python 3.11；仓库锁定了 `pydantic==2.5.0` 等依赖，Python 3.13 可能无法安装
 
 ## ✨ 功能特性
 
@@ -51,6 +57,13 @@
 - 支持目标进度云端计算
 - 默认后端地址：`http://119.29.55.112:8000`（自用部署地址；可在仪表盘「插件设置 → 后端 API 地址」中覆盖）
 
+### 🧩 其他能力（最新版）
+- 本地高级分析：后端不可用时仍可计算时间黑洞与专注曲线
+- 专注会话、习惯评分与活跃热力图、周期对比、匿名学习排行榜
+- 自定义分类规则与反馈、云端设置/规则同步、浏览记录搜索与时间线
+- JSON/CSV 导出、数据导入、存储配额提示、自动备份与恢复
+- 规则引擎、安静时段、每日摘要和右键快捷加入黑白名单
+
 ## 🚀 快速开始
 
 ### 1. 安装插件
@@ -58,34 +71,57 @@
 1. 克隆或下载本仓库
 ```bash
 git clone https://github.com/initialize-ye/BrowseMind.git
+cd BrowseMind
+npm ci
+npm run build
 ```
 
 2. 打开 Chrome 浏览器，访问 `chrome://extensions/`
 3. 开启右上角“开发者模式”
 4. 点击“加载已解压的扩展程序”
-5. 选择 `BrowseMind` 仓库根目录
+5. 选择 `BrowseMind` 仓库根目录（包含 `manifest.json` 的目录，不是 `dist`）
 6. 完成后，点击工具栏中的 BrowseMind 图标即可使用
+
+> 最新版 `manifest.json` 指向 `dist/background.bundle.js`，而 `dist/` 不进入版本库。
+> 新克隆后必须先执行 `npm ci && npm run build`，否则 Chrome 会提示找不到后台脚本。
+> 修改前端源码后也需要重新 `npm run build`，再在扩展管理页点击“重新加载”。
 
 ### 2. 启动后端（可选，但推荐）
 
 如果只想看本地统计，后端不是必需的；如果要使用同步、AI 分析、目标和高级分析，则需要启动后端。
+首次启动前，请先按下一节生成并填写 `.env` 中的 `AI_API_KEY` 与 `AUTH_BOOTSTRAP_TOKEN`。
 
 ```bash
 cd backend
+python -m venv venv
+# Windows: venv\Scripts\activate
+# macOS/Linux: source venv/bin/activate
 pip install -r requirements.txt
+cp .env.example .env
+# 编辑 .env（见下一节）后启动：
 python main.py
 ```
 
 本地 API 文档：
 - `http://localhost:8000/docs`
 
-### 3. 配置 AI（可选）
+### 3. 配置后端与 AI
 
 ```bash
 cd backend
-cp .env.example .env
-# 编辑 .env，填入你的 DeepSeek API Key
+# 编辑 .env：
+#   AI_API_KEY=你的 DeepSeek API Key
+#   AUTH_BOOTSTRAP_TOKEN=随机生成至少 32 字符的接入密钥
 ```
+
+生成接入密钥：
+
+```bash
+python -c "import secrets; print(secrets.token_urlsafe(32))"
+```
+
+`.env.example` 默认开启 `REQUIRE_TOKEN_FOR_READ=true`；开发调试时也可以显式设为 `false`。
+无论是否开启读鉴权，写接口都需要扩展先完成“服务器接入认证”。
 
 ## 💡 使用指南
 
@@ -131,6 +167,18 @@ cp .env.example .env
 即使没有后端，本地统计与图表仍然可以使用。
 
 ## ☁️ 云端同步
+
+### 首次接入认证
+
+服务端不再接受“任意客户端自报 token”。首次接入步骤：
+
+1. 在服务器 `.env` 配置随机生成的 `AUTH_BOOTSTRAP_TOKEN` 并重启后端
+2. 打开扩展的仪表盘 → 设置 → **服务器接入认证**
+3. 填入同一个 `AUTH_BOOTSTRAP_TOKEN`，点击“绑定访问令牌”
+4. 扩展会调用 `/api/auth/token` 换取独立的 `X-Auth-Token` 并只保存在本机
+
+接入密钥只保存在 `chrome.storage.local`，不会进入云端设置同步。若访问令牌失效，
+重新按上述步骤绑定即可；无需把服务端密钥写进源码或提交到仓库。
 
 ### 首次同步
 
@@ -404,19 +452,30 @@ python backend/main.py
 ## 📝 开发说明
 
 ### 扩展开发
-1. 修改前端文件后，去 `chrome://extensions/` 重新加载插件
-2. 使用 popup 验证弹窗交互
-3. 使用 Dashboard 验证大屏展示和设置行为
+1. 修改前端源文件后执行 `npm run build`
+2. 去 `chrome://extensions/` 重新加载插件
+3. 运行 `npm test`（当前 103 个前端测试）
+4. 使用 Dashboard 验证本地数据路径和后端已连接路径
 
 ### 后端开发
 ```bash
 cd backend
-pip install -r requirements.txt
+pip install -r requirements-dev.txt
 uvicorn main:app --reload --host 0.0.0.0 --port 8000
 ```
 
 本地文档：
 - `http://localhost:8000/docs`
+
+运行后端测试：
+
+```bash
+cd backend
+python -m pytest test_unit.py -q --timeout=30 -n 4
+```
+
+当前基线：后端 135 passed、前端 103 passed。`.github/workflows/ci.yml` 会在推送和 PR 上执行前后端测试与构建；
+后端部署工作流会先等待 `backend-tests` 通过。运维部署、排障和备份恢复请见 [backend/OPERATIONS.md](backend/OPERATIONS.md)。
 
 ### 关键文件
 

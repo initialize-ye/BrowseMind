@@ -74,9 +74,13 @@ IS_PRODUCTION = ENV in ('production', 'prod', 'release')
 REQUIRE_HTTPS = _env_bool('REQUIRE_HTTPS', default=IS_PRODUCTION)
 
 # 读接口是否也强制要求 token。
-# 默认 false（保持向后兼容：老客户端的无 token GET 仍放行）；
-# 生产环境建议设为 true，避免仅凭可猜测的 user_id 就能读取/导出他人数据。
-REQUIRE_TOKEN_FOR_READ = _env_bool('REQUIRE_TOKEN_FOR_READ', default=False)
+# 开发环境默认 false（向后兼容匿名只读）；生产环境默认 true，避免仅凭
+# 可猜测的 user_id 读取/导出数据。可用 REQUIRE_TOKEN_FOR_READ 显式覆盖。
+REQUIRE_TOKEN_FOR_READ = _env_bool('REQUIRE_TOKEN_FOR_READ', default=IS_PRODUCTION)
+
+# 首次接入密钥：扩展用它向 /api/auth/token 换取本机访问令牌。
+# 只允许管理员在服务端 .env 配置，绝不能通过接口下发或写入日志。
+AUTH_BOOTSTRAP_TOKEN = (os.getenv('AUTH_BOOTSTRAP_TOKEN') or '').strip()
 
 # 数据保留天数（与前端 dataRetentionDays 默认值对齐）
 DATA_RETENTION_DAYS = int(os.environ.get('DATA_RETENTION_DAYS', '30') or '30')
@@ -157,6 +161,17 @@ def validate_config():
             "请在 .env 或环境变量中设置 AI_API_KEY"
         )
 
+    bootstrap = (os.getenv('AUTH_BOOTSTRAP_TOKEN') or '').strip()
+    if not bootstrap:
+        warnings.append(
+            "AUTH_BOOTSTRAP_TOKEN 未配置：扩展无法领取访问令牌（/api/auth/token 不可用）；"
+            "请在 .env 设置至少 32 字符的随机密钥"
+        )
+    elif len(bootstrap) < 32:
+        warnings.append(
+            "AUTH_BOOTSTRAP_TOKEN 过短（建议至少 32 字符）：请用 secrets.token_urlsafe(32) 重新生成"
+        )
+
     # AI 服务固定为 DeepSeek，AI_PROVIDER 不再支持其他值（保留读取仅为给出迁移提示）
     provider = (os.getenv('AI_PROVIDER') or 'deepseek').strip().lower()
     if provider != 'deepseek':
@@ -169,19 +184,24 @@ def validate_config():
     if model:
         if model in ('deepseek-chat', 'deepseek-reasoner'):
             warnings.append(
-                f"AI_MODEL={model!r} 已于 2026-07-24 停用，请改为 deepseek-v4-flash"
+                f"AI_MODEL={model!r} 已于 2026-07-24 停用，请改为 deepseek-flash"
                 "（非思考）或 deepseek-v4-pro（更强，支持思考模式）"
             )
-        elif model not in ('deepseek-v4-flash', 'deepseek-v4-pro'):
+        elif model == 'deepseek-v4-flash':
+            warnings.append(
+                "AI_MODEL='deepseek-v4-flash' 是旧的临时兼容别名，"
+                "请改用官方当前模型 ID deepseek-flash"
+            )
+        elif model not in ('deepseek-flash', 'deepseek-v4-pro'):
             warnings.append(
                 f"AI_MODEL={model!r} 不是 DeepSeek 当前有效模型名"
-                "（可用：deepseek-v4-flash / deepseek-v4-pro），调用将失败并回退到规则分析"
+                "（可用：deepseek-flash / deepseek-v4-pro），调用将失败并回退到规则分析"
             )
 
     if IS_PRODUCTION:
         if not _env_bool('REQUIRE_HTTPS', default=True):
             warnings.append("生产环境 REQUIRE_HTTPS=false：用户数据将以明文 HTTP 传输，强烈建议开启")
-        if not _env_bool('REQUIRE_TOKEN_FOR_READ', default=False):
+        if not _env_bool('REQUIRE_TOKEN_FOR_READ', default=True):
             warnings.append(
                 "生产环境 REQUIRE_TOKEN_FOR_READ=false：仅凭 user_id 即可读取/导出他人数据，"
                 "建议设为 true（需确认所有客户端都已携带 X-Auth-Token）"
