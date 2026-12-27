@@ -764,21 +764,28 @@ export class DataSync {
       }
 
       // 获取本地数据和分类覆盖规则
-      const { browsingData = [], classificationOverrides = {} } = await chrome.storage.local.get(['browsingData', 'classificationOverrides']);
+      const { browsingData = [], classificationOverrides = {}, classificationFeedback = {} } = await chrome.storage.local.get([
+        'browsingData', 'classificationOverrides', 'classificationFeedback'
+      ]);
 
       if (browsingData.length === 0) {
         _syncLog('没有需要同步的数据');
         return { success: true, message: '没有需要同步的数据' };
       }
 
-      // 初始化分类器（带用户覆盖规则）
-      const classifier = new WebsiteClassifier(classificationOverrides);
+      // 初始化分类器（带用户覆盖规则和反馈学习）
+      const classifier = new WebsiteClassifier(classificationOverrides, classificationFeedback);
 
       // 转换数据格式并分类（截断超长字段避免后端 422）
       const records = browsingData.map(record => {
         const domain = _extractDomainForSync(record.url);
         const title = record.title || '';
-        const category = record.category || classifier.classify(domain || '', title, record.url || '');
+        // 重新计算分类，而不是沿用旧 record.category：这样新的分类规则、
+        // 用户覆盖和反馈才能反映到云端。非标准分类（如快速笔记 note）保留原值。
+        const standardCategory = !record.category || ['learning', 'coding', 'entertainment', 'social', 'tools', 'other'].includes(record.category);
+        const category = standardCategory
+          ? classifier.classify(domain || '', title, record.url || '')
+          : record.category;
 
         // 确保 date 字段格式正确 (YYYY-MM-DD)
         let date = record.date;

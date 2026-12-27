@@ -72,7 +72,7 @@ function loadModule(filename, extraGlobals = {}, returnExpr) {
 }
 
 const dpExports = loadModule('dataProcessor.js', {},
-  '{ DataProcessor, WebsiteClassifier, StatisticsAnalyzer, LocalAdvancedAnalyzer, splitSpanByLocalMidnight, withBrowsingDataLock, isTrackableTabUrl, STORAGE_QUOTA_BYTES, BACKUP_MAX_SNAPSHOTS, BACKUP_BUDGET_BYTES, BACKUP_MIN_INTERVAL_MS, BACKUP_CHANGE_THRESHOLD, QUOTA_WARN_RATIO, QUOTA_CRITICAL_RATIO, estimateUtf8Bytes, estimateJsonBytes, computeRecordsChecksum, sanitizeBrowsingRecords, packRecordsForBackup, unpackRecordsFromBackup, buildBackupSnapshot, verifyBackupSnapshot, shouldCreateBackup, planBackupRetention, computeStorageLevel, mergeBrowsingRecords }');
+  '{ DataProcessor, WebsiteClassifier, StatisticsAnalyzer, LocalAdvancedAnalyzer, matchesKeyword, splitSpanByLocalMidnight, withBrowsingDataLock, isTrackableTabUrl, STORAGE_QUOTA_BYTES, BACKUP_MAX_SNAPSHOTS, BACKUP_BUDGET_BYTES, BACKUP_MIN_INTERVAL_MS, BACKUP_CHANGE_THRESHOLD, QUOTA_WARN_RATIO, QUOTA_CRITICAL_RATIO, estimateUtf8Bytes, estimateJsonBytes, computeRecordsChecksum, sanitizeBrowsingRecords, packRecordsForBackup, unpackRecordsFromBackup, buildBackupSnapshot, verifyBackupSnapshot, shouldCreateBackup, planBackupRetention, computeStorageLevel, mergeBrowsingRecords }');
 const dsExports = loadModule('dataSync.js', {
   chrome,
   fetch: () => Promise.resolve({ ok: true, json: () => Promise.resolve({}) }),
@@ -292,6 +292,24 @@ test('classify() categorizes known domains', () => {
 test('classify() returns other for unknown domains', () => {
   const classifier = new dpContext.WebsiteClassifier();
   assertEqual(classifier.classify('random-site-xyz.com', '', ''), 'other', 'Unknown should be other');
+});
+
+test('matchesKeyword() requires word boundaries', () => {
+  assertEqual(dpExports.matchesKeyword('Daily activity tracker', 'ai'), false, 'Daily 不应命中 ai');
+  assertEqual(dpExports.matchesKeyword('Daily activity tracker', 'tv'), false, 'activity 不应命中 tv');
+  assertEqual(dpExports.matchesKeyword('Using AI today', 'ai'), true, '独立词 AI 应命中');
+  assertEqual(dpExports.matchesKeyword('使用AI工具', 'ai'), true, '中文紧邻也应作为词边界');
+  assertEqual(dpExports.matchesKeyword('openapi documentation', 'api'), false, 'openapi 不应命中 api');
+});
+
+test('classifyDetailed() 不把 Daily/activity 的子串当作关键词加分', () => {
+  const classifier = new dpContext.WebsiteClassifier();
+  const result = classifier.classifyDetailed(
+    'random-site-xyz.com',
+    'Daily activity tracker',
+    'https://random-site-xyz.com'
+  );
+  assertEqual(result.category, 'other', '无真实关键词时不应被误分类为工具或娱乐');
 });
 
 test('classify() applies user overrides', () => {
@@ -1310,15 +1328,19 @@ asyncTest('DataSync.syncLocalData() 正常构建域名与分类', async () => {
   dsExports.DataSync.prototype.pullFromServer = async function() {};
   try {
     chrome.storage.local._data = {
-      browsingData: [{ url: 'https://www.github.com/owner/repo', title: 'Repo', visitTime: Date.now(), duration: 30 }],
+      browsingData: [
+        { url: 'https://www.github.com/owner/repo', title: 'Repo', visitTime: Date.now(), duration: 30, category: 'entertainment' },
+        { url: 'note://quick-note', title: '记得买牛奶', domain: 'note', category: 'note', visitTime: Date.now(), duration: 0, isNote: true }
+      ],
       classificationOverrides: {}
     };
     const ds = new dsExports.DataSync('http://localhost:9999');
     const result = await ds.syncLocalData();
     assertEqual(result.success, true, '同步应成功');
-    assertEqual(uploaded.length, 1, '应上传 1 条记录');
+    assertEqual(uploaded.length, 2, '应上传 2 条记录');
     assertEqual(uploaded[0].domain, 'github.com', '同步时域名应归一化');
-    assertEqual(uploaded[0].category, 'coding', '同步时应完成分类');
+    assertEqual(uploaded[0].category, 'coding', '同步时应按最新规则重新分类，而非沿用旧 category');
+    assertEqual(uploaded[1].category, 'note', '非标准分类应保留');
   } finally {
     dsExports.DataSync.prototype.uploadData = originalUpload;
     dsExports.DataSync.prototype.pullFromServer = originalPull;

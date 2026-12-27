@@ -457,7 +457,7 @@ python backend/main.py
 ### 扩展开发
 1. 修改前端源文件后执行 `npm run build`
 2. 去 `chrome://extensions/` 重新加载插件
-3. 运行 `npm test`（当前 109 个前端测试）
+3. 运行 `npm test`（当前 111 个前端测试）
 4. 使用 Dashboard 验证本地数据路径和后端已连接路径
 
 ### 后端开发
@@ -477,7 +477,7 @@ cd backend
 python -m pytest test_unit.py -q --timeout=30 -n 4
 ```
 
-当前基线：后端 136 passed、前端 109 passed。`.github/workflows/ci.yml` 会在推送和 PR 上执行前后端测试与构建；
+当前基线：后端 136 passed、前端 111 passed。`.github/workflows/ci.yml` 会在推送和 PR 上执行前后端测试与构建；
 后端部署工作流会先等待 `backend-tests` 通过。运维部署、排障和备份恢复请见 [backend/OPERATIONS.md](backend/OPERATIONS.md)。
 
 ### 关键文件

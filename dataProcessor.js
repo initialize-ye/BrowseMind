@@ -6,6 +6,36 @@ export function _toLocalDate(ts) {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
+// ==================== 关键词匹配（带词边界） ====================
+// 旧实现用 text.includes(keyword)，'ai' 会命中 "daily"/"email"、'tv' 会命中
+// "activity"，造成大量误分类。改为要求关键词两侧不是 ASCII 字母或数字
+// （中文、标点、空格均可作为边界）。
+const _keywordRegexCache = new Map();
+
+function _keywordRegex(keyword) {
+  const kw = String(keyword == null ? '' : keyword).toLowerCase();
+  if (!kw) return null;
+  let re = _keywordRegexCache.get(kw);
+  if (!re) {
+    const escaped = kw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    re = new RegExp(`(^|[^a-z0-9])${escaped}([^a-z0-9]|$)`, 'i');
+    _keywordRegexCache.set(kw, re);
+  }
+  return re;
+}
+
+/**
+ * 判断文本是否命中关键词（要求词边界）。
+ * @param {string} text
+ * @param {string} keyword
+ * @returns {boolean}
+ */
+export function matchesKeyword(text, keyword) {
+  const re = _keywordRegex(keyword);
+  if (!re) return false;
+  return re.test(String(text == null ? '' : text).toLowerCase());
+}
+
 // browsingData 的「读-改-写」跨上下文互斥锁。
 // 扩展页面与 service worker 同属一个 chrome-extension:// origin，Web Locks
 // 可以串行化它们的写入；环境不支持时回退到模块内 Promise 队列。
@@ -387,7 +417,7 @@ export class WebsiteClassifier {
   }
 
   includesAny(text, keywords = []) {
-    return keywords.some(keyword => text.includes(keyword));
+    return (keywords || []).some(keyword => matchesKeyword(text, keyword));
   }
 
   // 根据规则计算分类得分：域名(90) > 主机名关键词(45) > 标题强关键词(28/个) > 标题弱关键词(12/个) > 路径关键词(18)
@@ -408,14 +438,14 @@ export class WebsiteClassifier {
     }
 
     // 标题强关键词 — 每命中一个加 28 分，上限 60
-    const strongTitleHits = (rule.strongKeywords || []).filter(keyword => title.includes(keyword)).length;
+    const strongTitleHits = (rule.strongKeywords || []).filter(keyword => matchesKeyword(title, keyword)).length;
     if (strongTitleHits) {
       score += Math.min(60, strongTitleHits * 28);
       matchedBy.push('title');
     }
 
     // 标题弱关键词 — 每命中一个加 12 分，上限 30
-    const weakTitleHits = (rule.weakKeywords || []).filter(keyword => title.includes(keyword)).length;
+    const weakTitleHits = (rule.weakKeywords || []).filter(keyword => matchesKeyword(title, keyword)).length;
     if (weakTitleHits) {
       score += Math.min(30, weakTitleHits * 12);
       matchedBy.push('title');
