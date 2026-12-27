@@ -243,10 +243,12 @@ async function toggleSidebar() {
     if (trendChart) trendChart.resize();
     if (hourlyChart) hourlyChart.resize();
     if (attentionChart) attentionChart.resize();
+    relayoutHeatmap();
     requestAnimationFrame(() => {
       if (trendChart) trendChart.resize();
       if (hourlyChart) hourlyChart.resize();
       if (attentionChart) attentionChart.resize();
+      relayoutHeatmap();
     });
   }, 320);
 }
@@ -299,10 +301,12 @@ async function switchSidebarTab(tab, options = {}) {
       } finally {
         _chartsRendering = false;
       }
+      relayoutHeatmap();
     } else if (!_chartsRendering) {
       requestAnimationFrame(() => {
         if (trendChart) trendChart.resize();
         if (hourlyChart) hourlyChart.resize();
+        relayoutHeatmap();
       });
     }
   } else {
@@ -1193,11 +1197,22 @@ function renderTreemap() {
 
 // ==================== 活跃热力图（GitHub 贡献图风格） ====================
 // GitHub 风格热力图 — 按日聚合浏览时长，自适应单元格大小，支持月份边界和 tooltip
+let _lastHeatmapData = [];
+
+function relayoutHeatmap() {
+  if (!_lastHeatmapData.length) return;
+  const scrollEl = document.getElementById('heatmapScroll');
+  // 面板隐藏时 clientWidth 为 0；等切换到 Dashboard 可见后再渲染。
+  if (!scrollEl || scrollEl.clientWidth === 0) return;
+  renderHeatmap(_lastHeatmapData);
+}
+
 function renderHeatmap(browsingData) {
   const grid = document.getElementById('heatmapGrid');
   const labelsEl = document.getElementById('heatmapLabels');
   const tip = document.getElementById('heatmapTip');
   if (!grid) return;
+  _lastHeatmapData = browsingData;
 
   // Aggregate duration by date
   const dailyDuration = {};
@@ -1214,13 +1229,17 @@ function renderHeatmap(browsingData) {
   const startDate = new Date(today);
   startDate.setDate(startDate.getDate() - daysBack + 1);
 
-  // 自适应单元格尺寸：固定 2px gap，单元格填满剩余空间
+  // 自适应单元格尺寸：固定 2px gap，单元格填满剩余空间。
+  // 旧上限 15px 会在宽面板里留下大块右侧空白；提高到 32px 让它真正铺满。
   const scrollEl = document.getElementById('heatmapScroll');
-  const containerWidth = scrollEl ? scrollEl.clientWidth - 26 : 600;
   const weeks = 26;
   const hmGap = 2;
-  let hmSize = Math.floor((containerWidth - (weeks - 1) * hmGap) / weeks);
-  hmSize = Math.max(8, Math.min(15, hmSize));
+  const scrollWidth = scrollEl ? scrollEl.clientWidth : 0;
+  // 面板隐藏时保留一个可用的默认值，切回 Dashboard 时 relayoutHeatmap 会重算。
+  let hmSize = scrollWidth > 0
+    ? Math.floor((scrollWidth - 26 - (weeks - 1) * hmGap) / weeks)
+    : 15;
+  hmSize = Math.max(8, Math.min(32, hmSize));
   grid.style.setProperty('--hm-size', hmSize + 'px');
   grid.style.setProperty('--hm-gap', hmGap + 'px');
   labelsEl.style.setProperty('--hm-size', hmSize + 'px');
@@ -3014,6 +3033,7 @@ window.addEventListener('resize', () => {
     if (activeSidebarTab === 'dashboard') {
       if (trendChart) trendChart.resize();
       if (hourlyChart) hourlyChart.resize();
+      relayoutHeatmap();
     }
     if (attentionChart) attentionChart.resize();
   }, 150);
