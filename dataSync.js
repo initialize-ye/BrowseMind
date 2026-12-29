@@ -239,7 +239,8 @@ export async function authFetch(url, options = {}) {
   const { automatic, ...init } = options;
   const token = await accessFor(base, automatic);
   return fetch(target.href, {
-    ...init, headers: { ...init.headers, 'X-Auth-Token': token },
+    ...init, signal: init.signal ?? AbortSignal.timeout(120000),
+    headers: { ...init.headers, 'X-Auth-Token': token },
     credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer'
   });
 }
@@ -248,7 +249,7 @@ export async function bindAccess(raw, key, userId) {
   const base = safeBase(raw);
   if (!key.trim() || !userId) throw new Error('请填写接入密钥');
   const response = await fetch(base + '/api/auth/token', {
-    method: 'POST', redirect: 'error', credentials: 'omit', referrerPolicy: 'no-referrer',
+    method: 'POST', signal: AbortSignal.timeout(15000), redirect: 'error', credentials: 'omit', referrerPolicy: 'no-referrer',
     headers: { 'Content-Type': 'application/json', 'X-Bootstrap-Token': key.trim() },
     body: JSON.stringify({ user_id: userId })
   });
@@ -856,7 +857,7 @@ export class DataSync {
       if (!Number.isFinite(record.visitTime) || record.visitTime < 946684800000 ||
           record.visitTime > 4102444800000) throw new Error('记录时间异常，请先运行数据完整性检查。');
       const domain = _extractDomainForSync(record.url);
-      const title = record.title || '';
+      const title = String(record.title || '');
       // 重新计算分类，而不是沿用旧 record.category：这样新的分类规则、
       // 用户覆盖和反馈才能反映到云端。其余自定义分类保留原值。
       const standardCategory = !record.category || ['learning', 'coding', 'entertainment', 'social', 'tools', 'other'].includes(record.category);
@@ -892,13 +893,18 @@ export class DataSync {
       const unchanged = digest && previous?.[batches.length] === digest;
       batches.push(digest);
       if (unchanged) continue;
-      await this.uploadData(batch);
+      try {
+        await this.uploadData(batch);
+      } catch (error) {
+        if (!sent) throw error;
+        throw partialFailure(`已发送 ${sent} 条，后续批次失败，尚未完成同步。本地记录保留，请重试。`);
+      }
       sent += batch.length;
     }
     let pulled;
     try {
       pulled = await this.pullFromServer();
-    } catch (err) {
+    } catch {
       throw partialFailure(`已发送 ${sent} 条记录，云端拉取未完成，本地记录保留。请检查连接或重新绑定后重试。`);
     }
     if (incomplete.length) {
@@ -1008,7 +1014,7 @@ export class DataSync {
 
         const url = `${this.apiBaseUrl}/api/settings/${this.userId}`;
         const resp = await this._request(url, { method: 'GET', cache: 'no-store' });
-        if (resp && (resp.status === 401 || resp.status === 403)) {
+        if (!resp.ok) {
           let body = '';
           try { body = String(await resp.text()).slice(0, 500); } catch { /* ignore */ }
           const authDiag = classifyHttpStatus(resp.status, body);
@@ -1020,7 +1026,9 @@ export class DataSync {
           diag.raw = authDiag.raw;
           diag.endpoint = url;
         }
-      } catch { /* 鉴权探测失败不覆盖连通性结论 */ }
+      } catch (error) {
+        return (this.lastDiagnosis = classifyErrorMessage(error.message));
+      }
     }
 
     this.lastDiagnosis = diag;

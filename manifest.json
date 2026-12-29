@@ -1,7 +1,8 @@
 {
   "manifest_version": 3,
+  "incognito": "not_allowed",
   "name": "BrowseMind",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "minimum_chrome_version": "111",
   "description": "分析浏览历史，生成AI行为报告",
   "permissions": [

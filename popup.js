@@ -327,7 +327,7 @@ async function updateConnectionStatus() {
 function applyConnectionDiagnosis(dot, aiBtn, diag) {
   const connected = !!(diag && diag.ok);
   const tip = connected ? '已连接后端' : formatDiagnosisText(diag);
-  dot.style.background = connected ? 'var(--green)' : 'var(--red)';
+  dot.style.background = connected ? 'var(--green)' : diag?.code === 'LOCAL_ONLY' ? 'var(--muted)' : 'var(--red)';
   dot.title = tip;
   const pill = dot.parentElement;
   if (pill) pill.title = tip;

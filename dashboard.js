@@ -423,7 +423,7 @@ async function disconnectServer() {
   _connectionCache = { result: null, diag: null, time: 0 };
   dataSync = null;
   await initDataSync();
-  await refreshServerAuthState();
+  await refreshDashboard();
 }
 
 async function bindServerAccess() {
@@ -448,11 +448,12 @@ async function bindServerAccess() {
     const client = await initDataSync();
     await client.initUserId();
     await bindAccess(base, key, client.userId);
+    dataSync = null;
+    await refreshDashboard();
     await refreshServerAuthState();
-    _connectionCache = { result: null, diag: null, time: 0 };
-    setServerAuthStatus('已绑定访问令牌，后续同步将使用该令牌', 'success');
     log('服务器访问令牌绑定成功');
   } catch (error) {
+    await refreshServerAuthState();
     setServerAuthStatus(error.message || '绑定失败', 'danger');
     log(`绑定服务器访问令牌失败：${error.message || error}`);
   } finally {
@@ -2376,16 +2377,14 @@ async function refreshDashboard() {
   const days = preferences.analysisDays;
   const hour = new Date().getHours();
   const greeting = hour < 6 ? '夜深了' : hour < 12 ? '早上好' : hour < 14 ? '中午好' : hour < 18 ? '下午好' : '晚上好';
-  const connDot = `<span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${connected ? 'var(--green)' : 'var(--red)'};vertical-align:middle;margin-right:4px;"></span>`;
-  const connText = connected ? '云服务器连接正常' : `${escapeHtml(diag.title)}（点击查看怎么修）`;
+  const localOnly = diag.code === 'LOCAL_ONLY';
+  const connDot = `<span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${connected ? 'var(--green)' : localOnly ? 'var(--muted)' : 'var(--red)'};vertical-align:middle;margin-right:4px;"></span>`;
+  const connText = connected ? '云服务器连接正常' : localOnly ? '仅本地模式' : `${escapeHtml(diag.title)}（点击查看怎么修）`;
   const statusNote = document.getElementById('statusNote');
   statusNote.innerHTML = `${connDot}${connText} · 已载入 ${analytics.count} 条本地记录 · ${syncText} · 分析窗口 ${days} 天`;
   statusNote.title = connected ? '已连接后端' : formatDiagnosisText(diag);
-  if (!connected && !statusNote.dataset.diagBound) {
-    statusNote.dataset.diagBound = '1';
-    statusNote.style.cursor = 'pointer';
-    statusNote.addEventListener('click', () => showConnectionDiagnosis(_connectionCache.diag));
-  }
+  statusNote.style.cursor = connected ? '' : 'pointer';
+  statusNote.onclick = connected ? null : () => showConnectionDiagnosis(diag);
   document.getElementById('analysisWindowDesc').textContent = `${greeting} — 查看最近 ${days} 天的访问、分类、时段和高频站点。`;
   document.getElementById('weekVisitsLabel').textContent = `${days} 天访问`;
   document.getElementById('trendChartTitle').textContent = `${days} 天趋势`;
@@ -2665,7 +2664,22 @@ function showSettingsStatus(text) {
   _settingsStatusTimer = setTimeout(() => el.classList.remove('visible'), 2000);
 }
 async function resetApiBaseUrl() { const button = document.getElementById('resetApiBtn'); setButtonBusy(button, true, '恢复中...'); try { clearTimeout(_autoSaveTimer); await chrome.storage.local.set({ ...DEFAULT_PREFERENCES, ...disconnected }); await initDataSync(); await loadPreferences(); setNote('已恢复默认插件设置', 'success'); log('已恢复默认插件设置'); await refreshDashboard(); } finally { setButtonBusy(button, false); } }
-async function testApiConnection() { const button = document.getElementById('testApiBtn'); setButtonBusy(button, true, '测试中...'); try { await initDataSync(); const connected = await dataSync.checkConnection(); _connectionCache = { result: connected, time: Date.now() }; setNote(connected ? '连接成功' : '连接失败，请检查云服务器服务', connected ? 'success' : 'danger'); log(connected ? '后端连接测试成功' : '后端连接测试失败'); } finally { setButtonBusy(button, false); } }
+async function testApiConnection() {
+  const button = document.getElementById('testApiBtn');
+  setButtonBusy(button, true, '测试中...');
+  try {
+    const input = document.getElementById('apiBaseUrlInput').value;
+    if (input.trim()) safeBase(input);
+    await initDataSync();
+    const diag = await cachedDiagnose(true);
+    setNote(diag.ok ? '连接成功' : diag.title + '。' + diag.suggestion,
+      diag.ok ? 'success' : diag.code === 'LOCAL_ONLY' ? 'info' : 'danger');
+  } catch (e) {
+    setNote(e.message, 'danger');
+  } finally {
+    setButtonBusy(button, false);
+  }
+}
 
 // 渲染通知历史列表
 async function renderNotificationHistory() {
@@ -2986,6 +3000,11 @@ document.getElementById('apiBaseUrlInput').addEventListener('input', () => {
   document.getElementById('autoSyncEnabledInput').checked = false;
   document.getElementById('autoSyncEnabledInput').disabled = true;
   document.getElementById('bootstrapTokenInput').value = '';
+  _connectionCache = { result: null, diag: null, time: 0 };
+  const note = document.getElementById('statusNote');
+  note.textContent = '仅本地模式 · 地址变更后请重新绑定';
+  note.onclick = null;
+  note.title = '';
   chrome.storage.local.set({ ...disconnected }).then(refreshServerAuthState);
 });
 document.querySelectorAll('[data-pref]').forEach(el => {

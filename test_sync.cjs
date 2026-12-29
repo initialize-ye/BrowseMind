@@ -19,7 +19,7 @@ function sandbox(state = {}, handler = () => ({ success: true })) {
     async remove(keys) { for (const key of [keys].flat()) delete state[key]; }
   };
   const context = vm.createContext({
-    chrome: { storage: { local } }, URL, AbortController, setTimeout, clearTimeout,
+    chrome: { storage: { local } }, URL, AbortController, AbortSignal, setTimeout, clearTimeout,
     TextEncoder, crypto: require("node:crypto").webcrypto,
     console: { error() {}, warn() {}, log() {} },
     fetch: async (url, init) => {

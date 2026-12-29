@@ -2,7 +2,7 @@
 
 一个智能的 Chrome 浏览行为分析插件，帮助你了解时间都花在哪里了。
 
-![Version](https://img.shields.io/badge/version-1.3.0-blue)
+![Version](https://img.shields.io/badge/version-1.4.0-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 ![Chrome](https://img.shields.io/badge/chrome-extension-orange)
 
@@ -58,6 +58,7 @@
 - 数据上传到云端后端
 - 支持 AI 分析与高级分析
 - 支持目标进度云端计算
+- 1.4.0 起不在无痕窗口运行。升级后请在 Chrome 扩展管理页重新加载本地扩展。
 - 默认仅在本机统计，不设默认服务器。绑定后可手动同步，自动同步另行开启。
 
 ### 🧩 其他能力（最新版）

@@ -74,7 +74,7 @@ function loadModule(filename, extraGlobals = {}, returnExpr) {
 const dpExports = loadModule('dataProcessor.js', {},
   '{ DataProcessor, WebsiteClassifier, StatisticsAnalyzer, LocalAdvancedAnalyzer, matchesKeyword, splitSpanByLocalMidnight, withBrowsingDataLock, isTrackableTabUrl, STORAGE_QUOTA_BYTES, BACKUP_MAX_SNAPSHOTS, BACKUP_BUDGET_BYTES, BACKUP_MIN_INTERVAL_MS, BACKUP_CHANGE_THRESHOLD, QUOTA_WARN_RATIO, QUOTA_CRITICAL_RATIO, estimateUtf8Bytes, estimateJsonBytes, computeRecordsChecksum, sanitizeBrowsingRecords, packRecordsForBackup, unpackRecordsFromBackup, buildBackupSnapshot, verifyBackupSnapshot, shouldCreateBackup, planBackupRetention, computeStorageLevel, mergeBrowsingRecords }');
 const dsExports = loadModule('dataSync.js', {
-  chrome,
+  chrome, AbortSignal,
   fetch: () => Promise.resolve({ ok: true, json: () => Promise.resolve({}) }),
   module: { exports: {} },
   crypto: { randomUUID: () => 'test-uuid' },
