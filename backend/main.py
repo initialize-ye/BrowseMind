@@ -13,7 +13,7 @@ from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
 from sqlalchemy.orm import Session
-from sqlalchemy import text as sa_text
+from sqlalchemy import text as sa_text, tuple_
 from datetime import datetime, timedelta
 from typing import List
 import csv
@@ -423,24 +423,21 @@ async def upload_browsing_data(
 
     try:
         saved_count = 0
-        # SessionLocal 使用 autoflush=False：查询看不到同一请求中尚未提交的新记录。
-        # 维护待写入索引，保证同一批次里的完全重复项也只落一行。
+        # 复合索引按用户、URL 和访问时间匹配。每次 400 对，低于 SQLite 旧版参数上限。
+        rows = [(item, safe_timestamp_to_datetime(item.visit_time)) for item in batch.records]
+        keys = list(dict.fromkeys((item.url, visit_dt) for item, visit_dt in rows))
         pending_by_key = {}
+        for offset in range(0, len(keys), 400):
+            existing_rows = db.query(BrowsingRecord).filter(
+                BrowsingRecord.user_id == batch.user_id,
+                tuple_(BrowsingRecord.url, BrowsingRecord.visit_time).in_(keys[offset:offset + 400])
+            ).all()
+            pending_by_key.update(((r.url, r.visit_time), r) for r in existing_rows)
 
-        for record_data in batch.records:
-            # 检查是否已存在（避免重复，用 url + visit_time 去重）
-            visit_dt = safe_timestamp_to_datetime(record_data.visit_time)
+        # 同批新行在 commit 前仍需参与合并。
+        for record_data, visit_dt in rows:
             key = (record_data.url, visit_dt)
             existing = pending_by_key.get(key)
-            if existing is None:
-                existing = db.query(BrowsingRecord).filter(
-                    BrowsingRecord.user_id == batch.user_id,
-                    BrowsingRecord.url == record_data.url,
-                    BrowsingRecord.visit_time == visit_dt
-                ).first()
-            if existing is not None:
-                pending_by_key[key] = existing
-
             if existing:
                 # 更新停留时间（取最大值，因为同一次访问不应出现更短的记录）
                 if record_data.duration > existing.duration:
@@ -481,13 +478,14 @@ async def upload_browsing_data(
 
     except Exception as e:
         db.rollback()
-        logger.error("上传失败: %s", e)
+        logger.error("上传失败: %s", type(e).__name__)
         raise HTTPException(status_code=500, detail="上传失败，请稍后重试")
 
 
 @app.get("/api/records/{user_id}", response_model=List[BrowsingRecordResponse])
 async def get_user_records(
     user_id: str,
+    limit: int = Query(10000, ge=1, le=10000),
     days: int = Query(7, ge=1, le=365),
     db: Session = Depends(get_db)
 ):
@@ -502,7 +500,7 @@ async def get_user_records(
     records = db.query(BrowsingRecord).filter(
         BrowsingRecord.user_id == user_id,
         BrowsingRecord.visit_time >= start_date
-    ).order_by(BrowsingRecord.visit_time.desc()).all()
+    ).order_by(BrowsingRecord.visit_time.desc(), BrowsingRecord.id.desc()).limit(limit).all()
 
     return [BrowsingRecordResponse(
         id=r.id,
@@ -512,6 +510,7 @@ async def get_user_records(
         domain=r.domain,
         category=r.category,
         visit_time=r.visit_time.isoformat(),
+        visit_time_ms=round(r.visit_time.timestamp() * 1000),
         duration=r.duration,
         date=r.date,
         created_at=r.created_at.isoformat()

@@ -61,6 +61,7 @@ class BrowsingRecordResponse(BaseModel):
     domain: Optional[str]
     category: Optional[str]
     visit_time: str
+    visit_time_ms: Optional[int] = None
     duration: int
     date: str
     created_at: str

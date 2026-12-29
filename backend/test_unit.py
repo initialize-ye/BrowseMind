@@ -256,6 +256,40 @@ class TestUpload:
 # ==================== 记录查询 API ====================
 
 class TestRecords:
+    def test_sync_limit_and_epoch(self, client, auth_headers, test_user_id, sample_records):
+        body = {"user_id": test_user_id, "records": sample_records}
+        assert client.post("/api/upload", json=body, headers=auth_headers).status_code == 200
+        path = f"/api/records/{test_user_id}"
+        data = client.get(path + "?limit=1", headers=auth_headers).json()
+        assert len(data) == 1
+        assert data[0]["visit_time_ms"] == max(r["visit_time"] for r in sample_records)
+        assert client.get(path + "?limit=10001", headers=auth_headers).status_code == 422
+
+    def test_upload_batched_lookup(self, client, auth_headers, db_engine, test_user_id, sample_records):
+        items = [{**sample_records[0], "url": f"https://site.test/{i}"} for i in range(405)]
+        body = {"user_id": test_user_id, "records": items}
+        assert client.post("/api/upload", json=body, headers=auth_headers).json()["data"]["saved_count"] == 405
+        selects = []
+
+        def capture(conn, cursor, statement, *args):
+            if statement.lstrip().upper().startswith("SELECT") and "browsing_records" in statement:
+                selects.append(statement)
+
+        event.listen(db_engine, "before_cursor_execute", capture)
+        try:
+            body["records"][-1]["duration"] += 20
+            body["records"][-1]["category"] = "tools"
+            response = client.post("/api/upload", json=body, headers=auth_headers)
+            assert response.json()["data"]["saved_count"] == 0
+            assert len(selects) == 2
+        finally:
+            event.remove(db_engine, "before_cursor_execute", capture)
+        latest = client.get(f"/api/records/{test_user_id}", headers=auth_headers).json()
+        assert len(latest) == 405
+        updated = next(r for r in latest if r["url"] == items[-1]["url"])
+        assert updated["category"] == "tools"
+        assert updated["duration"] == items[-1]["duration"]
+
     def test_get_records(self, client, auth_headers, test_user_id, sample_records):
         client.post("/api/upload", json={"user_id": test_user_id, "records": sample_records}, headers=auth_headers)
         resp = client.get(f"/api/records/{test_user_id}")
