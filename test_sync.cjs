@@ -20,6 +20,7 @@ function sandbox(state = {}, handler = () => ({ success: true })) {
   };
   const context = vm.createContext({
     chrome: { storage: { local } }, URL, AbortController, setTimeout, clearTimeout,
+    TextEncoder, crypto: require("node:crypto").webcrypto,
     console: { error() {}, warn() {}, log() {} },
     fetch: async (url, init) => {
       calls.push({ url, init });
@@ -94,4 +95,64 @@ test('上传不带凭据、查询串、锚点、本地路径、笔记、通知�
   await s.client.uploadData([{url:'https://a:b@site.test/page?q=x#secret',extra:'sensitive'},
     {url:'file:///example'}, {url:'note://quick-note'}, {url:'https://site.test',isNote:true}]);
   assert.deepEqual(JSON.parse(s.calls.at(-1).init.body).records, [{url:'https://site.test/page'}]);
+});
+
+function browserRows(n) {
+  const now = Date.now() - 60000;
+  return Array.from({ length: n }, (_, i) => ({
+    url: 'https://site.test/' + i + '?private=1', title: 'test', duration: 2, visitTime: now + i
+  }));
+}
+function backend(url) {
+  if (url.includes('/api/records/')) return [];
+  return { success: true };
+}
+
+test('自动同步 501 条拆成两批，增量更新时长、手动完整修复', async () => {
+  const s = sandbox({ ...bound, autoSyncEnabled: true, browsingData: browserRows(501) }, backend);
+  const auto = new s.DataSync(base, true);
+  assert.equal((await auto.syncLocalData()).sent, 501);
+  assert.equal((await auto.syncLocalData()).sent, 0);
+  s.state.browsingData[500].duration++;
+  assert.equal((await auto.syncLocalData()).sent, 1);
+  assert.equal((await s.client.syncLocalData()).sent, 501);
+  const batches = s.calls.filter(c => c.url.endsWith('/upload')).map(c => JSON.parse(c.init.body).records.length);
+  assert.deepEqual(batches, [500, 1, 1, 500, 1]);
+});
+
+test('空库可拉取，跨时区使用毫秒值，过期和其他用户的记录不混入', async () => {
+  const now = Date.now();
+  const row = { url: 'https://site.test/a?q=1', visit_time: '2020-01-01', visit_time_ms: now, duration: 12 };
+  const s = sandbox({ ...bound, dataRetentionDays: 1 }, url => url.includes('/records/') ? [
+    row, { ...row, visit_time_ms: now - 2 * 86400000 }, { ...row, user_id: 'another', url: 'https://b.test' }
+  ] : backend(url));
+  assert.equal((await s.client.syncLocalData()).received, 1);
+  assert.equal(s.state.browsingData[0].visitTime, now);
+  assert.equal(s.state.browsingData[0].url, 'https://site.test/a');
+  s.state.browsingData[0].url += '?local=1';
+  row.duration = 42;
+  assert.equal((await s.client.pullFromServer()).updated, 1);
+  assert.equal(s.state.browsingData[0].duration, 42);
+  assert.equal(s.state.browsingData[0].url, 'https://site.test/a?local=1');
+  assert.equal(s.state.browsingData.length, 1);
+});
+
+test('拉取失败、设置失败、未确认上传都不能推进同步时间或摘要', async () => {
+  for (const endpoint of ['/records/', '/settings/', '/upload']) {
+    const s = sandbox({ ...bound, browsingData: browserRows(1), lastSyncTime: 77 },
+      url => url.includes(endpoint) ? (endpoint === '/upload' ? { success: false } : new Response('', { status: 503 })) : backend(url));
+    await assert.rejects(s.client.syncLocalData());
+    assert.equal(s.state.lastSyncTime, 77);
+    assert.equal(s.state.syncSnapshot, undefined);
+  }
+});
+
+test('批次间关闭自动同步立即阻止后续上传', async () => {
+  const s = sandbox({ ...bound, autoSyncEnabled: true, browsingData: browserRows(501) }, url => {
+    if (url.endsWith('/upload')) s.state.autoSyncEnabled = false;
+    return backend(url);
+  });
+  await assert.rejects(new s.DataSync(base, true).syncLocalData());
+  assert.equal(s.calls.filter(c => c.url.endsWith('/upload')).length, 1);
+  assert.equal(s.state.lastSyncTime, undefined);
 });

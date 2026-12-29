@@ -216,7 +216,7 @@ export function safeBase(raw) {
 export const disconnected = {
   syncConsentBase: '', authToken: '', autoSyncEnabled: false,
   settingsSyncTime: 0, rulesSyncTime: 0, classificationRulesSyncTime: 0,
-  lastSyncTime: 0, autoSyncFailures: 0, autoSyncNextRetryAt: 0
+  lastSyncTime: 0, syncSnapshot: null, autoSyncFailures: 0, autoSyncNextRetryAt: 0
 };
 
 async function accessFor(base, automatic = false) {
@@ -610,8 +610,8 @@ export function describeSyncFailure(error) {
   return {
     ok: false,
     localDataIntact: true,
-    title: '数据没有上传成功',
-    message: `本地数据完好，只是没能上传到服务器。${diagnosis.title}。`,
+    title: '同步未完成',
+    message: error?.partial ? raw : `本地数据完好，同步未完成。${diagnosis.title}。`,
     suggestion: diagnosis.suggestion,
     diagnosis,
     raw
@@ -676,6 +676,19 @@ export async function clearAutoSyncFailure() {
 export async function shouldAutoSyncNow(now = Date.now()) {
   const { autoSyncNextRetryAt = 0 } = await chrome.storage.local.get('autoSyncNextRetryAt');
   return !(Number(autoSyncNextRetryAt) > now);
+}
+
+// 只保留每批的摘要，不在本地复制第二份浏览明细。手动同步始终全量重传。
+const UPLOAD_BATCH_SIZE = 500;
+async function batchDigest(records) {
+  if (!globalThis.crypto?.subtle) return null;
+  const bytes = new TextEncoder().encode(JSON.stringify(records));
+  const hash = await crypto.subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(hash), n => n.toString(16).padStart(2, '0')).join('');
+}
+
+function partialFailure(message) {
+  return Object.assign(new Error(message), { partial: true });
 }
 
 export class DataSync {
@@ -807,150 +820,153 @@ export class DataSync {
     }
   }
 
-  // 完整同步流程：同步设置 → 同步分类规则 → 上传浏览数据 → 拉取服务端记录
+  // 只在同步任务间互斥。采集写锁不跨越网络请求。
   async syncLocalData() {
-    await this._checkAccess();
-    try {
-      // 同步设置和分类规则
-      try {
-        const settingsResult = await this.syncSettings();
-        _syncLog('设置同步:', settingsResult.message);
-      } catch (e) {
-        console.warn('设置同步失败（不影响数据同步）:', e);
-      }
-      try {
-        const rulesResult = await this.syncClassificationRules();
-        _syncLog('分类规则同步:', rulesResult.message);
-      } catch (e) {
-        console.warn('分类规则同步失败（不影响数据同步）:', e);
-      }
-      try {
-        const engineResult = await this.syncRules();
-        _syncLog('规则引擎同步:', engineResult.message);
-      } catch (e) {
-        console.warn('规则引擎同步失败（不影响数据同步）:', e);
-      }
-
-      // 获取本地数据和分类覆盖规则
-      const { browsingData = [], classificationOverrides = {}, classificationFeedback = {} } = await chrome.storage.local.get([
-        'browsingData', 'classificationOverrides', 'classificationFeedback'
-      ]);
-
-      if (browsingData.length === 0) {
-        _syncLog('没有需要同步的数据');
-        return { success: true, message: '没有需要同步的数据' };
-      }
-
-      // 初始化分类器（带用户覆盖规则和反馈学习）
-      const classifier = new WebsiteClassifier(classificationOverrides, classificationFeedback);
-
-      // 转换数据格式并分类（截断超长字段避免后端 422）
-      const records = browsingData.map(record => {
-        const url = syncUrl(record.url);
-        if (!url || record.isNote || record.category === 'note') return null;
-        const domain = _extractDomainForSync(record.url);
-        const title = record.title || '';
-        // 重新计算分类，而不是沿用旧 record.category：这样新的分类规则、
-        // 用户覆盖和反馈才能反映到云端。非标准分类（如快速笔记 note）保留原值。
-        const standardCategory = !record.category || ['learning', 'coding', 'entertainment', 'social', 'tools', 'other'].includes(record.category);
-        const category = standardCategory
-          ? classifier.classify(domain || '', title, record.url || '')
-          : record.category;
-
-        // 确保 date 字段格式正确 (YYYY-MM-DD)
-        let date = record.date;
-        if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
-          try { date = _toLocalDate(record.visitTime); } catch { date = _toLocalDate(Date.now()); }
-        }
-
-        return {
-          url,
-          title: title.slice(0, 2000),
-          domain: domain ? domain.slice(0, 253) : domain,
-          category: (category || '').slice(0, 50),
-          visit_time: Math.floor(record.visitTime), // 转换为整数
-          duration: Math.floor(record.duration || 0), // 转换为整数
-          date
-        };
-      }).filter(Boolean);
-
-      // 上传到服务器
-      const result = await this.uploadData(records);
-
-      // 从服务器拉取数据（补充本地可能缺失的记录）
-      try {
-        await this.pullFromServer();
-      } catch (e) {
-        console.warn('拉取服务器数据失败（不影响上传）:', e);
-      }
-
-      // 记录最后同步时间
-      await chrome.storage.local.set({
-        lastSyncTime: Date.now()
-      });
-
-      return result;
-
-    } catch (error) {
-      console.error('同步失败:', error);
-      throw error;
+    if (globalThis.navigator?.locks?.request) {
+      return navigator.locks.request('browsemind:sync', () => this._syncOnce());
     }
+    return this._syncOnce();
   }
 
-  // 供 UI 使用的 extractDomain 在 shared.js；同步路径使用本文件的 _extractDomainForSync。
-
-  // 从服务器拉取浏览记录，按 url+visitTime 去重后合并到本地
-  _pullMutex = Promise.resolve();
-  async pullFromServer() {
-    // 串行化并发 pull 调用，防止 read-modify-write 竞态
-    const prev = this._pullMutex;
-    let release;
-    this._pullMutex = new Promise(r => { release = r; });
-    await prev;
-    try {
+  async _syncOnce() {
+    await this._checkAccess();
     await this.initUserId();
+    const incomplete = [];
+    for (const [label, sync] of [['设置', this.syncSettings], ['分类规则', this.syncClassificationRules], ['规则', this.syncRules]]) {
+      try {
+        const result = await sync.call(this);
+        if (result.action === 'skip') incomplete.push(label);
+      } catch {
+        incomplete.push(label);
+      }
+    }
 
+    // 获取本地数据和分类覆盖规则
+    const { browsingData = [], classificationOverrides = {}, classificationFeedback = {} } = await chrome.storage.local.get([
+      'browsingData', 'classificationOverrides', 'classificationFeedback'
+    ]);
+
+    // 初始化分类器（带用户覆盖规则和反馈学习）
+    const classifier = new WebsiteClassifier(classificationOverrides, classificationFeedback);
+
+    // 转换数据格式并分类（截断超长字段避免后端 422）
+    const records = browsingData.map(record => {
+      const url = syncUrl(record?.url);
+      if (!url || record.isNote || record.category === 'note') return null;
+      if (!Number.isFinite(record.visitTime) || record.visitTime < 946684800000 ||
+          record.visitTime > 4102444800000) throw new Error('记录时间异常，请先运行数据完整性检查。');
+      const domain = _extractDomainForSync(record.url);
+      const title = record.title || '';
+      // 重新计算分类，而不是沿用旧 record.category：这样新的分类规则、
+      // 用户覆盖和反馈才能反映到云端。其余自定义分类保留原值。
+      const standardCategory = !record.category || ['learning', 'coding', 'entertainment', 'social', 'tools', 'other'].includes(record.category);
+      const category = standardCategory
+        ? classifier.classify(domain || '', title, record.url || '')
+        : record.category;
+
+      // 确保 date 字段格式正确 (YYYY-MM-DD)
+      let date = record.date;
+      if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+        try { date = _toLocalDate(record.visitTime); } catch { date = _toLocalDate(Date.now()); }
+      }
+
+      return {
+        url,
+        title: title.slice(0, 2000),
+        domain: domain ? domain.slice(0, 253) : domain,
+        category: (category || '').slice(0, 50),
+        visit_time: Math.floor(record.visitTime), // 转换为整数
+        duration: Math.max(0, Math.floor(Number(record.duration) || 0)), // 转换为整数
+        date
+      };
+    }).filter(Boolean);
+
+    const { syncSnapshot } = await chrome.storage.local.get('syncSnapshot');
+    const previous = this.automatic && syncSnapshot?.base === this.apiBaseUrl &&
+      syncSnapshot.userId === this.userId ? syncSnapshot.batches : [];
+    const batches = [];
+    let sent = 0;
+    for (let i = 0; i < records.length; i += UPLOAD_BATCH_SIZE) {
+      const batch = records.slice(i, i + UPLOAD_BATCH_SIZE);
+      const digest = await batchDigest(batch);
+      const unchanged = digest && previous?.[batches.length] === digest;
+      batches.push(digest);
+      if (unchanged) continue;
+      await this.uploadData(batch);
+      sent += batch.length;
+    }
+    let pulled;
+    try {
+      pulled = await this.pullFromServer();
+    } catch (err) {
+      throw partialFailure(`已发送 ${sent} 条记录，云端拉取未完成，本地记录保留。请检查连接或重新绑定后重试。`);
+    }
+    if (incomplete.length) {
+      throw partialFailure(`浏览记录已同步，${incomplete.join('、')}未完成，请重试。`);
+    }
+    await this._checkAccess();
+    await chrome.storage.local.set({
+      lastSyncTime: Date.now(),
+      syncSnapshot: { base: this.apiBaseUrl, userId: this.userId, batches }
+    });
+    return { success: true, sent, received: pulled?.added ?? 0, updated: pulled?.updated ?? 0,
+      message: `已发送 ${sent} 条，新增 ${pulled?.added ?? 0} 条，更新 ${pulled?.updated ?? 0} 条。` };
+  }
+
+  async pullFromServer() {
+    await this.initUserId();
+    const prefs = await getPreferences();
+    const days = Math.min(365, Math.max(1, Math.floor(prefs.dataRetentionDays) || 7));
     const response = await fetchWithRetry(
-      `${this.apiBaseUrl}/api/records/${this.userId}?limit=5000`,
+      `${this.apiBaseUrl}/api/records/${this.userId}?days=${days}&limit=10000`,
       { automatic: this.automatic }
     );
-    if (!response.ok) return;
+    if (!response.ok) throw new Error(`拉取记录失败: ${response.status}`);
+    const rows = await response.json();
+    if (!Array.isArray(rows)) throw new Error('服务器记录格式异常');
 
-    const serverRecords = await response.json();
-    if (!serverRecords || !serverRecords.length) return;
-
-    // 与服务 worker / 其他扩展页串行化读改写，避免覆盖同步期间新采集的记录。
-    await withBrowsingDataLock(async () => {
+    return withBrowsingDataLock(async () => {
       const { browsingData = [] } = await chrome.storage.local.get('browsingData');
-      const existingKeys = new Set(browsingData.map(r => `${syncUrl(r.url)}-${Math.floor(r.visitTime)}`));
-      let added = 0;
-
-      for (const sr of serverRecords) {
-        const visitTime = new Date(sr.visit_time).getTime();
-        const url = syncUrl(sr.url);
-        if (!url || sr.category === 'note') continue;
-        const key = `${url}-${visitTime}`;
-        if (existingKeys.has(key)) continue;
-
-        browsingData.push({
-          url,
-          title: sr.title || '',
-          domain: sr.domain || '',
-          category: sr.category || 'other',
-          visitTime,
-          duration: sr.duration || 0,
-          date: sr.date || _toLocalDate(visitTime)
-        });
-        existingKeys.add(key);
+      if (!Array.isArray(browsingData)) throw new Error('请先修复本地记录');
+      const key = (url, time) => JSON.stringify([url, Math.floor(time)]);
+      const index = new Map(browsingData.map(r => [key(syncUrl(r.url), r.visitTime), r]));
+      const now = Date.now();
+      let added = 0, updated = 0;
+      for (const row of rows.slice(0, 10000)) {
+        if (row?.user_id && row.user_id !== this.userId) continue;
+        const url = syncUrl(row?.url);
+        if (!url || row.category === 'note') continue;
+        // 新后端使用绝对毫秒数。旧版 ISO 时间只做兼容读取。
+        const visitTime = row.visit_time_ms ?? Date.parse(row.visit_time);
+        if (!Number.isSafeInteger(visitTime) || visitTime < now - days * 86400000 ||
+            visitTime > now + 60000 || !Number.isFinite(row.duration) || row.duration < 0) continue;
+        const id = key(url, visitTime);
+        const current = index.get(id);
+        if (current) {
+          if (row.duration > (current.duration || 0)) {
+            current.duration = row.duration;
+            updated++;
+          }
+          continue;
+        }
+        // 不以云端记录挤掉未上传的本地数据。
+        if (browsingData.length >= 10000) continue;
+        const record = {
+          url, title: String(row.title || '').slice(0, 2000), domain: _extractDomainForSync(url) || '',
+          category: String(row.category || 'other').slice(0, 50),
+          visitTime, duration: row.duration, date: _toLocalDate(visitTime)
+        };
+        browsingData.push(record);
+        index.set(id, record);
         added++;
       }
-
-      if (added > 0) {
+      if (added || updated) {
+        await this._checkAccess();
+        browsingData.sort((a, b) => a.visitTime - b.visitTime);
         await chrome.storage.local.set({ browsingData });
-        _syncLog(`从服务器拉取了 ${added} 条新记录`);
       }
+      return { added, updated };
     });
-    } finally { release(); }
   }
 
   // 检查服务器连接（保持返回布尔值的旧契约）
@@ -1014,8 +1030,6 @@ export class DataSync {
   // 双向同步设置 — 三方决策：云端更新→拉取 / 本地更新→推送 / 首次→推送本地
   async syncSettings() {
     await this.initUserId();
-
-
     // 拉取云端设置
     let cloudData;
     try {
@@ -1064,8 +1078,6 @@ export class DataSync {
   // 同步分类规则（双向）
   async syncClassificationRules() {
     await this.initUserId();
-
-
     let cloudData;
     try {
       const resp = await this._request(`${this.apiBaseUrl}/api/classification-rules/${this.userId}`);
@@ -1094,6 +1106,7 @@ export class DataSync {
     if (cloudUpdatedAt > rulesSyncTime) {
       // 云端更新，合并到本地（两边都有的取最新，只一边有的保留）
       const merged = { ...classificationOverrides, ...cloudRules };
+      await this._checkAccess();
       await chrome.storage.local.set({ classificationOverrides: merged, classificationRulesSyncTime: Date.now() });
       return { action: 'pull', message: '已从云端合并分类规则' };
     }
@@ -1112,8 +1125,6 @@ export class DataSync {
   // 双向同步规则引擎规则
   async syncRules() {
     await this.initUserId();
-
-
     let cloudData;
     try {
       const resp = await this._request(`${this.apiBaseUrl}/api/rules/${this.userId}`);
@@ -1141,6 +1152,7 @@ export class DataSync {
 
     if (cloudUpdatedAt > rulesSyncTime) {
       // 云端更新，拉取到本地
+      await this._checkAccess();
       await chrome.storage.local.set({ rules: cloudRules || '[]', rulesSyncTime: Date.now() });
       return { action: 'pull', message: '已从云端拉取最新规则' };
     }
