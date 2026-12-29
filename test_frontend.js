@@ -484,7 +484,7 @@ test('getPreferences() returns defaults when storage is empty', async () => {
   chrome.storage.local._data = {};
   const prefs = await dsContext.getPreferences();
   assertEqual(prefs.apiBaseUrl, dsExports.DEFAULT_API_BASE_URL, 'Default API URL');
-  assertEqual(prefs.autoSyncEnabled, true, 'Default autoSyncEnabled');
+  assertEqual(prefs.autoSyncEnabled, false, 'Default autoSyncEnabled');
   assertEqual(prefs.notificationsEnabled, true, 'Default notificationsEnabled');
   assertEqual(prefs.focusLockEnabled, true, 'Default focusLockEnabled');
   assertEqual(prefs.notificationSound, true, 'Default notificationSound');
@@ -502,7 +502,7 @@ test('getPreferences() uses stored values', async () => {
 test('getPreferences() coerces booleans correctly', async () => {
   chrome.storage.local._data = { autoSyncEnabled: 'true', notificationsEnabled: 'false' };
   const prefs = await dsContext.getPreferences();
-  assertEqual(prefs.autoSyncEnabled, true, '"true" should coerce to true');
+  assertEqual(prefs.autoSyncEnabled, false, '旧版设置不代表授权');
   assertEqual(prefs.notificationsEnabled, false, '"false" should coerce to false');
 });
 
@@ -888,11 +888,8 @@ test('isInQuietHours() handles midnight-crossing range', () => {
 // ==================== API 地址 ====================
 console.log('\n=== API Base URL ===');
 
-test('DEFAULT_API_BASE_URL 是合法的 http(s) 地址', () => {
-  const url = dsExports.DEFAULT_API_BASE_URL;
-  assert(/^https?:\/\/.+/.test(url), '默认地址必须是 http(s) 协议');
-  // 自用部署允许 IP + 明文 HTTP；安全提示由 isInsecureApiBaseUrl() 在设置页给出
-  assert(!/\/$/.test(url), '默认地址不应以斜杠结尾');
+test('新安装不指定云端服务器', () => {
+  assertEqual(dsExports.DEFAULT_API_BASE_URL, '', '默认仅本地');
 });
 
 test('normalizeApiBaseUrl() 去除空白与末尾斜杠', () => {
@@ -1025,16 +1022,16 @@ test('computeBackoffDelay() 指数增长且有上限与抖动', () => {
 });
 
 asyncTest('diagnoseConnection() 健康检查通过时返回 OK', async () => {
-  const diag = await dsExports.diagnoseConnection('http://example.test:8000', {
+  const diag = await dsExports.diagnoseConnection('https://example.test:8000', {
     fetchImpl: async () => ({ status: 200, ok: true, text: async () => '{"status":"ok"}' })
   });
   assertEqual(diag.ok, true, '健康检查通过应为 OK');
   assertEqual(diag.code, 'OK', 'code 应为 OK');
-  assertEqual(diag.endpoint, 'http://example.test:8000/health', '应探测 /health');
+  assertEqual(diag.endpoint, 'https://example.test:8000/health', '应探测 /health');
 });
 
 asyncTest('diagnoseConnection() 区分端口不通与跨域被拒', async () => {
-  const portClosed = await dsExports.diagnoseConnection('http://119.29.55.112:8000', {
+  const portClosed = await dsExports.diagnoseConnection('https://example.test:8000', {
     fetchImpl: async (_url, init) => {
       if (init && init.mode === 'no-cors') throw new TypeError('Failed to fetch');
       throw new TypeError('Failed to fetch');
@@ -1043,7 +1040,7 @@ asyncTest('diagnoseConnection() 区分端口不通与跨域被拒', async () => 
   assertEqual(portClosed.code, 'PORT_UNREACHABLE', '两次都失败应判定端口不通');
   assert(portClosed.suggestion.includes('安全组') || portClosed.suggestion.includes('防火墙'), '建议应提到防火墙/安全组');
 
-  const cors = await dsExports.diagnoseConnection('http://119.29.55.112:8000', {
+  const cors = await dsExports.diagnoseConnection('https://example.test:8000', {
     fetchImpl: async (_url, init) => {
       if (init && init.mode === 'no-cors') return { status: 0, type: 'opaque' };
       throw new TypeError('Failed to fetch');
@@ -1054,18 +1051,18 @@ asyncTest('diagnoseConnection() 区分端口不通与跨域被拒', async () => 
 });
 
 asyncTest('diagnoseConnection() 识别超时、离线与 HTTP 错误', async () => {
-  const timeout = await dsExports.diagnoseConnection('http://example.test:8000', {
+  const timeout = await dsExports.diagnoseConnection('https://example.test:8000', {
     fetchImpl: async () => { const e = new Error('aborted'); e.name = 'AbortError'; throw e; }
   });
   assertEqual(timeout.code, 'TIMEOUT', 'AbortError 应判定超时');
 
-  const offline = await dsExports.diagnoseConnection('http://example.test:8000', {
+  const offline = await dsExports.diagnoseConnection('https://example.test:8000', {
     online: false,
     fetchImpl: async () => { throw new TypeError('Failed to fetch'); }
   });
   assertEqual(offline.code, 'OFFLINE', '离线应判定 OFFLINE');
 
-  const serverError = await dsExports.diagnoseConnection('http://example.test:8000', {
+  const serverError = await dsExports.diagnoseConnection('https://example.test:8000', {
     fetchImpl: async () => ({ status: 503, ok: false, text: async () => '{"database":"error"}' })
   });
   assertEqual(serverError.code, 'SERVER_ERROR', '503 应判定服务端错误');
@@ -1328,6 +1325,7 @@ asyncTest('DataSync.syncLocalData() 正常构建域名与分类', async () => {
   dsExports.DataSync.prototype.pullFromServer = async function() {};
   try {
     chrome.storage.local._data = {
+      apiBaseUrl: 'http://localhost:9999', syncConsentBase: 'http://localhost:9999', authToken: 'fixture',
       browsingData: [
         { url: 'https://www.github.com/owner/repo', title: 'Repo', visitTime: Date.now(), duration: 30, category: 'entertainment' },
         { url: 'note://quick-note', title: '记得买牛奶', domain: 'note', category: 'note', visitTime: Date.now(), duration: 0, isNote: true }
@@ -1337,10 +1335,9 @@ asyncTest('DataSync.syncLocalData() 正常构建域名与分类', async () => {
     const ds = new dsExports.DataSync('http://localhost:9999');
     const result = await ds.syncLocalData();
     assertEqual(result.success, true, '同步应成功');
-    assertEqual(uploaded.length, 2, '应上传 2 条记录');
+    assertEqual(uploaded.length, 1, '只上传网页，不上传笔记');
     assertEqual(uploaded[0].domain, 'github.com', '同步时域名应归一化');
     assertEqual(uploaded[0].category, 'coding', '同步时应按最新规则重新分类，而非沿用旧 category');
-    assertEqual(uploaded[1].category, 'note', '非标准分类应保留');
   } finally {
     dsExports.DataSync.prototype.uploadData = originalUpload;
     dsExports.DataSync.prototype.pullFromServer = originalPull;

@@ -14,16 +14,12 @@ function _extractDomainForSync(url) {
   }
 }
 
-// 后端 API 默认地址。
-// 自用部署：指向你自己的后端服务器。
-// ⚠️ 安全提示：明文 HTTP 传输意味着浏览记录在网络链路（公共 WiFi、运营商）上可被窃听。
-// 若要更安全，可给后端配 HTTPS 域名（反向代理 + 证书），然后把这里改成 https://你的域名。
-// 用户仍可在仪表盘「插件设置 → 后端 API 地址」中覆盖（chrome.storage.local.apiBaseUrl）。
-export const DEFAULT_API_BASE_URL = 'http://119.29.55.112:8000';
+// 未显式绑定时仅在本机统计。旧版地址和令牌不是用户同意同步的证据。
+export const DEFAULT_API_BASE_URL = '';
 
 export const DEFAULT_PREFERENCES = {
   apiBaseUrl: DEFAULT_API_BASE_URL,
-  autoSyncEnabled: true,
+  autoSyncEnabled: false,
   autoSyncDebounceMs: 15000,
   autoSyncMinIntervalMs: 2 * 60 * 1000,
   dataRetentionDays: 7,
@@ -52,11 +48,23 @@ export const DEFAULT_PREFERENCES = {
 };
 
 // 模块级缓存：避免每次调用都重新计算 Object.keys
-const ALL_PREF_KEYS = Object.keys(DEFAULT_PREFERENCES);
+const ALL_PREF_KEYS = [...Object.keys(DEFAULT_PREFERENCES), 'syncConsentBase'];
+const CLOUD_KEYS = [
+  'notificationsEnabled', 'minVisitDurationSeconds', 'blackholeThresholdMinutes',
+  'analysisDays', 'interventionsEnabled', 'domainAllowlist', 'quietHoursStart',
+  'quietHoursEnd', 'focusDurations', 'focusLockEnabled', 'dailySummaryEnabled',
+  'dailySummaryHour', 'accentColor', 'fontSize', 'chartScheme', 'notificationSound'
+];
+
+function cloudPreferences(values) {
+  return Object.fromEntries(CLOUD_KEYS.filter(key => Object.hasOwn(values, key))
+    .map(key => [key, values[key]]));
+}
+
 
 /**
  * 规范化后端 API 地址：去空白、去掉末尾斜杠。
- * 空值回退到默认地址（保持 chrome.storage.local.apiBaseUrl 可覆盖的机制）。
+ * 空值表示仅本地。
  * @param {string} raw
  * @returns {string}
  */
@@ -85,7 +93,8 @@ export async function getPreferences() {
   const bool = (value, fallback) => value == null ? fallback : (value === true || value === 'true');
   return {
     apiBaseUrl: (stored.apiBaseUrl != null && stored.apiBaseUrl !== '') ? normalizeApiBaseUrl(stored.apiBaseUrl) : defaults.apiBaseUrl,
-    autoSyncEnabled: bool(stored.autoSyncEnabled, defaults.autoSyncEnabled),
+    autoSyncEnabled: Boolean(stored.syncConsentBase && stored.syncConsentBase === stored.apiBaseUrl &&
+      stored.autoSyncEnabled === true),
     autoSyncDebounceMs: stored.autoSyncDebounceMs != null ? Number(stored.autoSyncDebounceMs) : defaults.autoSyncDebounceMs,
     autoSyncMinIntervalMs: stored.autoSyncMinIntervalMs != null ? Number(stored.autoSyncMinIntervalMs) : defaults.autoSyncMinIntervalMs,
     dataRetentionDays: stored.dataRetentionDays != null ? Number(stored.dataRetentionDays) : defaults.dataRetentionDays,
@@ -158,13 +167,22 @@ export function decompressRecords(records) {
   }));
 }
 
+// 同步副本不带账号、参数、锚点。排除本地文件、扩展页和快速笔记。
+export function syncUrl(raw) {
+  try {
+    const url = new URL(raw);
+    if (!['http:', 'https:'].includes(url.protocol)) return null;
+    return (url.origin + url.pathname).slice(0, 2048);
+  } catch { return null; }
+}
+
 // 带重试的 fetch 封装
 export async function fetchWithRetry(url, options = {}, maxRetries = 2) {
   for (let i = 0; i <= maxRetries; i++) {
     try {
-      return await fetch(url, options);
+      return await authFetch(url, options);
     } catch (error) {
-      if (i === maxRetries) throw error;
+      if (i === maxRetries || error.name !== 'TypeError') throw error;
       await new Promise(r => setTimeout(r, 1000 * (i + 1)));
     }
   }
@@ -180,29 +198,69 @@ export function formatDuration(seconds) {
   return remain ? `${hours}小时${remain}分钟` : `${hours}小时`;
 }
 
-// 带认证头的 fetch 封装（供 popup/dashboard 直接调用后端 API 时使用）
-let _cachedAuthToken = null;
-let _authTokenTime = 0;
-const _AUTH_TOKEN_TTL = 60000; // 60 秒刷新一次
-export function clearAuthTokenCache() {
-  _cachedAuthToken = null;
-  _authTokenTime = 0;
+// 限制令牌和数据的目标。绑定范围包括反向代理的路径前缀。
+export function safeBase(raw) {
+  const base = normalizeApiBaseUrl(raw);
+  if (!base) throw new Error('仅本地模式：请先在插件设置中配置服务器。');
+  let parsed;
+  try { parsed = new URL(base); } catch { throw new Error('服务器地址格式错误'); }
+  const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname);
+  if (parsed.protocol !== 'https:' && !(loopback && parsed.protocol === 'http:')) {
+    throw new Error('远程服务器必须使用 HTTPS，HTTP 仅允许本机回环地址。');
+  }
+  if (parsed.username || parsed.password || /[?#\\\s]/.test(base) ||
+      !/^https?:\/\/[^/]/i.test(base)) throw new Error('服务器地址不能包含账号、密码、空格、参数或片段。');
+  return parsed.href.replace(/\/+$/, '');
+}
+
+export const disconnected = {
+  syncConsentBase: '', authToken: '', autoSyncEnabled: false,
+  settingsSyncTime: 0, rulesSyncTime: 0, classificationRulesSyncTime: 0,
+  lastSyncTime: 0, autoSyncFailures: 0, autoSyncNextRetryAt: 0
+};
+
+async function accessFor(base, automatic = false) {
+  const state = await chrome.storage.local.get(['apiBaseUrl', 'syncConsentBase', 'authToken', 'autoSyncEnabled']);
+  if (!base || base !== state.apiBaseUrl || base !== state.syncConsentBase ||
+      typeof state.authToken !== 'string' || !state.authToken.trim() ||
+      (automatic && state.autoSyncEnabled !== true)) {
+    throw new Error('仅本地模式：请先确认服务器地址并绑定访问令牌。');
+  }
+  return state.authToken;
 }
 
 export async function authFetch(url, options = {}) {
-  if (!_cachedAuthToken || Date.now() - _authTokenTime > _AUTH_TOKEN_TTL) {
-    const { authToken } = await chrome.storage.local.get('authToken');
-    _cachedAuthToken = authToken || '';
-    _authTokenTime = Date.now();
+  const { apiBaseUrl } = await chrome.storage.local.get('apiBaseUrl');
+  const base = safeBase(apiBaseUrl);
+  const target = new URL(url);
+  if (!target.href.startsWith(base + '/api/') || target.username || target.password) {
+    throw new Error('请求地址与授权服务器不一致');
   }
-  const headers = { ...(options.headers || {}) };
-  if (_cachedAuthToken) headers['X-Auth-Token'] = _cachedAuthToken;
-  return fetch(url, { ...options, headers });
+  const { automatic, ...init } = options;
+  const token = await accessFor(base, automatic);
+  return fetch(target.href, {
+    ...init, headers: { ...init.headers, 'X-Auth-Token': token },
+    credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer'
+  });
 }
 
-// ==================== 连接诊断 ====================
-// 目标：后端连不上时告诉用户「为什么连不上」和「怎么修」，而不是只说「连接失败」。
-// 诊断只用 GET /health（后端公开端点，无需 token），并带超时，避免 UI 长时间挂起。
+export async function bindAccess(raw, key, userId) {
+  const base = safeBase(raw);
+  if (!key.trim() || !userId) throw new Error('请填写接入密钥');
+  const response = await fetch(base + '/api/auth/token', {
+    method: 'POST', redirect: 'error', credentials: 'omit', referrerPolicy: 'no-referrer',
+    headers: { 'Content-Type': 'application/json', 'X-Bootstrap-Token': key.trim() },
+    body: JSON.stringify({ user_id: userId })
+  });
+  if (!response.ok) throw new Error('绑定失败（HTTP ' + response.status + '）');
+  const { token } = await response.json();
+  if (typeof token !== 'string' || !token.trim()) throw new Error('服务器没有返回访问令牌');
+  if ((await chrome.storage.local.get('apiBaseUrl')).apiBaseUrl !== base) {
+    throw new Error('服务器地址已变化，请重新绑定。');
+  }
+  await chrome.storage.local.remove('bootstrapToken');
+  await chrome.storage.local.set({ ...disconnected, apiBaseUrl: base, syncConsentBase: base, authToken: token });
+}
 
 /** 主探测超时（毫秒） */
 export const DIAGNOSIS_TIMEOUT_MS = 5000;
@@ -214,6 +272,10 @@ export const DIAGNOSIS_PROBE_TIMEOUT_MS = 2500;
  * code 供程序判断，title/detail/suggestion 供界面展示。
  */
 const DIAGNOSIS_TEMPLATES = {
+  LOCAL_ONLY: {
+    title: '仅本地模式', detail: '未授权云端连接，浏览记录保留在本机。',
+    suggestion: '如需同步，请在插件设置中确认 HTTPS 地址并绑定访问令牌。'
+  },
   OK: {
     title: '后端连接正常',
     detail: '服务器健康检查通过。',
@@ -227,17 +289,17 @@ const DIAGNOSIS_TEMPLATES = {
   INVALID_URL: {
     title: '后端地址格式不正确',
     detail: '当前配置的后端地址不是有效的 http(s) 地址。',
-    suggestion: '请到「插件设置 → 后端 API 地址」填写形如 http://IP:端口 或 https://域名 的地址。'
+    suggestion: '请到「插件设置 → 后端 API 地址」填写形如 http://localhost:端口 或 https://域名 的地址。'
   },
   DNS_FAILED: {
     title: '找不到服务器（域名解析失败）',
     detail: '浏览器无法把你填的域名解析成 IP 地址。',
-    suggestion: '请确认域名拼写无误且仍然有效；若服务器只有 IP，请直接把地址改成 http://IP:端口。'
+    suggestion: '请确认域名拼写无误且仍然有效；远程地址请使用支持 HTTPS 的域名。'
   },
   TLS_ERROR: {
     title: '服务器证书有问题',
     detail: '已连上服务器，但它的 HTTPS 证书无法通过校验（过期、自签名或域名不匹配）。',
-    suggestion: '请给后端换上有效的证书（Let\'s Encrypt 免费），或暂时改用 http:// 地址。'
+    suggestion: '请给后端换上有效的证书（Let\'s Encrypt 免费）。'
   },
   TIMEOUT: {
     title: '连接服务器超时',
@@ -262,7 +324,7 @@ const DIAGNOSIS_TEMPLATES = {
   HTTPS_REQUIRED: {
     title: '服务器要求使用加密连接（HTTPS）',
     detail: '服务器已开启强制 HTTPS，但当前配置的是明文 HTTP 地址。',
-    suggestion: '请把后端地址改成 https:// 开头（推荐给后端配域名 + 证书）；或者在后端把 REQUIRE_HTTPS 设为 false（仅在你信任的网络里这么做）。'
+    suggestion: '请把后端地址改成 https:// 开头（推荐给后端配域名 + 证书）。'
   },
   NOT_FOUND: {
     title: '服务器上找不到这个接口',
@@ -401,7 +463,7 @@ async function _probe(fetchImpl, url, opts) {
     timer = setTimeout(() => { try { controller.abort(); } catch { /* ignore */ } }, timeoutMs);
   }
   try {
-    const init = { method: 'GET', cache: 'no-store' };
+    const init = { method: 'GET', cache: 'no-store', redirect: 'error', credentials: 'omit' };
     if (opts.mode) init.mode = opts.mode;
     if (controller) init.signal = controller.signal;
     const response = await fetchImpl(url, init);
@@ -429,7 +491,10 @@ export async function diagnoseConnection(apiBaseUrl, options = {}) {
   const probeTimeoutMs = Number(options.probeTimeoutMs) > 0
     ? Number(options.probeTimeoutMs)
     : Math.min(DIAGNOSIS_PROBE_TIMEOUT_MS, timeoutMs);
-  const fetchImpl = options.fetchImpl || (typeof fetch === 'function' ? fetch : null);
+  const fetchImpl = options.fetchImpl || (async (url, init) => {
+    await accessFor(safeBase(base));
+    return fetch(url, init);
+  });
   const online = options.online !== undefined
     ? options.online !== false
     : !(typeof navigator !== 'undefined' && navigator && navigator.onLine === false);
@@ -442,7 +507,7 @@ export async function diagnoseConnection(apiBaseUrl, options = {}) {
 
   let parsed;
   try {
-    parsed = new URL(base);
+    parsed = new URL(safeBase(base));
   } catch {
     return buildDiagnosis('INVALID_URL', { endpoint, raw: base });
   }
@@ -614,23 +679,23 @@ export async function shouldAutoSyncNow(now = Date.now()) {
 }
 
 export class DataSync {
-  constructor(apiBaseUrl = DEFAULT_API_BASE_URL) {
+  constructor(apiBaseUrl = DEFAULT_API_BASE_URL, automatic = false) {
+    this.automatic = automatic;
     this.apiBaseUrl = normalizeApiBaseUrl(apiBaseUrl);
     this.userId = null;
     this._initPromise = null; // mutex for concurrent initUserId() calls
-    this._authToken = null;
     /** 最近一次诊断结果（供 UI 展示原因与修复建议） */
     this.lastDiagnosis = null;
     this._diagnosisPromise = null;
     this._diagnosisTime = 0;
   }
 
-  async _getAuthHeaders() {
-    if (!this._authToken) {
-      const { authToken } = await chrome.storage.local.get('authToken');
-      this._authToken = authToken || '';
-    }
-    return this._authToken ? { 'X-Auth-Token': this._authToken } : {};
+  _checkAccess() {
+    return accessFor(safeBase(this.apiBaseUrl), this.automatic);
+  }
+
+  _request(url, init = {}) {
+    return authFetch(url, { ...init, automatic: this.automatic });
   }
 
   // 初始化用户ID（带互斥锁，防止并发生成重复ID）
@@ -664,28 +729,31 @@ export class DataSync {
     try {
       const payload = {
         user_id: this.userId,
-        records: records
+        records: records.flatMap(record => {
+          const url = syncUrl(record.url);
+          if (!url || record.isNote || record.category === 'note') return [];
+          const { title, domain, category, visit_time, duration, date } = record;
+          return [{ url, title, domain, category, visit_time, duration, date }];
+        })
       };
 
       _syncLog(`上传数据: ${records.length} 条记录`);
 
-      const authHeaders = await this._getAuthHeaders();
       const response = await fetchWithRetry(`${this.apiBaseUrl}/api/upload`, {
+        automatic: this.automatic,
         method: 'POST',
         headers: {
-          'Content-Type': 'application/json',
-          ...authHeaders
+          'Content-Type': 'application/json'
         },
         body: JSON.stringify(payload)
       });
 
       if (!response.ok) {
-        const errorText = await response.text();
-        console.error('上传失败详情:', errorText);
-        throw new Error(`上传失败: ${response.status} - ${errorText}`);
+        throw new Error(`上传失败: ${response.status}`);
       }
 
       const result = await response.json();
+      if (result?.success !== true) throw new Error('服务器未确认上传成功');
       _syncLog('数据上传成功:', result);
       return result;
 
@@ -700,10 +768,9 @@ export class DataSync {
     await this.initUserId();
 
     try {
-      const authHeaders = await this._getAuthHeaders();
-      const response = await fetch(
+
+      const response = await this._request(
         `${this.apiBaseUrl}/api/analysis/${this.userId}?days=${days}`,
-        { headers: authHeaders }
       );
 
       if (!response.ok) {
@@ -724,8 +791,8 @@ export class DataSync {
     await this.initUserId();
 
     try {
-      const authHeaders = await this._getAuthHeaders();
-      const response = await fetch(`${this.apiBaseUrl}/api/stats/${this.userId}`, { headers: authHeaders });
+
+      const response = await this._request(`${this.apiBaseUrl}/api/stats/${this.userId}`);
 
       if (!response.ok) {
         throw new Error(`获取统计失败: ${response.status}`);
@@ -742,6 +809,7 @@ export class DataSync {
 
   // 完整同步流程：同步设置 → 同步分类规则 → 上传浏览数据 → 拉取服务端记录
   async syncLocalData() {
+    await this._checkAccess();
     try {
       // 同步设置和分类规则
       try {
@@ -778,6 +846,8 @@ export class DataSync {
 
       // 转换数据格式并分类（截断超长字段避免后端 422）
       const records = browsingData.map(record => {
+        const url = syncUrl(record.url);
+        if (!url || record.isNote || record.category === 'note') return null;
         const domain = _extractDomainForSync(record.url);
         const title = record.title || '';
         // 重新计算分类，而不是沿用旧 record.category：这样新的分类规则、
@@ -794,7 +864,7 @@ export class DataSync {
         }
 
         return {
-          url: (record.url || '').slice(0, 2048),
+          url,
           title: title.slice(0, 2000),
           domain: domain ? domain.slice(0, 253) : domain,
           category: (category || '').slice(0, 50),
@@ -802,7 +872,7 @@ export class DataSync {
           duration: Math.floor(record.duration || 0), // 转换为整数
           date
         };
-      });
+      }).filter(Boolean);
 
       // 上传到服务器
       const result = await this.uploadData(records);
@@ -839,10 +909,10 @@ export class DataSync {
     await prev;
     try {
     await this.initUserId();
-    const authHeaders = await this._getAuthHeaders();
+
     const response = await fetchWithRetry(
       `${this.apiBaseUrl}/api/records/${this.userId}?limit=5000`,
-      { headers: authHeaders }
+      { automatic: this.automatic }
     );
     if (!response.ok) return;
 
@@ -852,16 +922,18 @@ export class DataSync {
     // 与服务 worker / 其他扩展页串行化读改写，避免覆盖同步期间新采集的记录。
     await withBrowsingDataLock(async () => {
       const { browsingData = [] } = await chrome.storage.local.get('browsingData');
-      const existingKeys = new Set(browsingData.map(r => `${r.url}-${r.visitTime}`));
+      const existingKeys = new Set(browsingData.map(r => `${syncUrl(r.url)}-${Math.floor(r.visitTime)}`));
       let added = 0;
 
       for (const sr of serverRecords) {
         const visitTime = new Date(sr.visit_time).getTime();
-        const key = `${sr.url}-${visitTime}`;
+        const url = syncUrl(sr.url);
+        if (!url || sr.category === 'note') continue;
+        const key = `${url}-${visitTime}`;
         if (existingKeys.has(key)) continue;
 
         browsingData.push({
-          url: sr.url,
+          url,
           title: sr.title || '',
           domain: sr.domain || '',
           category: sr.category || 'other',
@@ -909,15 +981,17 @@ export class DataSync {
   }
 
   async _doDiagnose(options) {
+    try { await this._checkAccess(); }
+    catch { return (this.lastDiagnosis = buildDiagnosis('LOCAL_ONLY')); }
     const diag = await diagnoseConnection(this.apiBaseUrl, options);
 
     // 连得上时再探测一次需要令牌的只读接口，用于发现 401/403 鉴权问题
     if (diag.ok && options.checkAuth !== false) {
       try {
         await this.initUserId();
-        const authHeaders = await this._getAuthHeaders();
+
         const url = `${this.apiBaseUrl}/api/settings/${this.userId}`;
-        const resp = await fetch(url, { method: 'GET', headers: authHeaders, cache: 'no-store' });
+        const resp = await this._request(url, { method: 'GET', cache: 'no-store' });
         if (resp && (resp.status === 401 || resp.status === 403)) {
           let body = '';
           try { body = String(await resp.text()).slice(0, 500); } catch { /* ignore */ }
@@ -940,30 +1014,28 @@ export class DataSync {
   // 双向同步设置 — 三方决策：云端更新→拉取 / 本地更新→推送 / 首次→推送本地
   async syncSettings() {
     await this.initUserId();
-    const authHeaders = await this._getAuthHeaders();
+
 
     // 拉取云端设置
     let cloudData;
     try {
-      const resp = await fetch(`${this.apiBaseUrl}/api/settings/${this.userId}`, { headers: authHeaders });
+      const resp = await this._request(`${this.apiBaseUrl}/api/settings/${this.userId}`);
       if (!resp.ok) throw new Error('拉取失败');
       cloudData = await resp.json();
     } catch {
       return { action: 'skip', message: '无法拉取云端设置' };
     }
 
-    const cloudSettings = cloudData.settings || {};
+    const cloudSettings = cloudPreferences(cloudData.settings || {});
     const cloudUpdatedAt = cloudData.updated_at ? new Date(cloudData.updated_at).getTime() : 0;
     const { settingsSyncTime = 0 } = await chrome.storage.local.get('settingsSyncTime');
-
-    // 本地设置
-    const localPrefs = await getPreferences();
+    const localPrefs = cloudPreferences(await getPreferences());
 
     if (!cloudUpdatedAt) {
       // 云端无设置，推送本地设置
-      const resp = await fetch(`${this.apiBaseUrl}/api/settings/${this.userId}`, {
+      const resp = await this._request(`${this.apiBaseUrl}/api/settings/${this.userId}`, {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json', ...authHeaders },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(localPrefs)
       });
       if (!resp.ok) return { action: 'skip', message: `推送设置失败: ${resp.status}` };
@@ -973,32 +1045,15 @@ export class DataSync {
 
     if (cloudUpdatedAt > settingsSyncTime) {
       // 云端更新，拉取到本地（合并：云端覆盖本地，但保留本地独有的键）
-      const rawMerged = { ...localPrefs, ...cloudSettings };
-      // 对合并结果应用类型强制转换，避免云端字符串值导致本地类型不匹配
-      const merged = {
-        ...rawMerged,
-        autoSyncEnabled: rawMerged.autoSyncEnabled === true || rawMerged.autoSyncEnabled === 'true',
-        autoSyncDebounceMs: rawMerged.autoSyncDebounceMs != null ? Number(rawMerged.autoSyncDebounceMs) : DEFAULT_PREFERENCES.autoSyncDebounceMs,
-        autoSyncMinIntervalMs: rawMerged.autoSyncMinIntervalMs != null ? Number(rawMerged.autoSyncMinIntervalMs) : DEFAULT_PREFERENCES.autoSyncMinIntervalMs,
-        dataRetentionDays: rawMerged.dataRetentionDays != null ? Number(rawMerged.dataRetentionDays) : DEFAULT_PREFERENCES.dataRetentionDays,
-        minVisitDurationSeconds: rawMerged.minVisitDurationSeconds != null ? Number(rawMerged.minVisitDurationSeconds) : DEFAULT_PREFERENCES.minVisitDurationSeconds,
-        notificationsEnabled: rawMerged.notificationsEnabled === true || rawMerged.notificationsEnabled === 'true',
-        blackholeThresholdMinutes: rawMerged.blackholeThresholdMinutes != null ? Number(rawMerged.blackholeThresholdMinutes) : DEFAULT_PREFERENCES.blackholeThresholdMinutes,
-        analysisDays: rawMerged.analysisDays != null ? Number(rawMerged.analysisDays) : DEFAULT_PREFERENCES.analysisDays,
-        interventionsEnabled: rawMerged.interventionsEnabled === true || rawMerged.interventionsEnabled === 'true',
-        dailySummaryEnabled: rawMerged.dailySummaryEnabled === true || rawMerged.dailySummaryEnabled === 'true',
-        dailySummaryHour: rawMerged.dailySummaryHour != null ? Number(rawMerged.dailySummaryHour) : DEFAULT_PREFERENCES.dailySummaryHour,
-        rulesSyncTime: rawMerged.rulesSyncTime != null ? Number(rawMerged.rulesSyncTime) : DEFAULT_PREFERENCES.rulesSyncTime,
-        notificationSound: rawMerged.notificationSound === true || rawMerged.notificationSound === 'true'
-      };
-      await chrome.storage.local.set({ ...merged, settingsSyncTime: Date.now() });
+      await this._checkAccess();
+      await chrome.storage.local.set({ ...cloudSettings, settingsSyncTime: Date.now() });
       return { action: 'pull', message: '已从云端拉取最新设置' };
     }
 
     // 本地更新或相同，推送本地设置
-    const resp = await fetch(`${this.apiBaseUrl}/api/settings/${this.userId}`, {
+    const resp = await this._request(`${this.apiBaseUrl}/api/settings/${this.userId}`, {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json', ...authHeaders },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(localPrefs)
     });
     if (!resp.ok) return { action: 'skip', message: `推送设置失败: ${resp.status}` };
@@ -1009,11 +1064,11 @@ export class DataSync {
   // 同步分类规则（双向）
   async syncClassificationRules() {
     await this.initUserId();
-    const authHeaders = await this._getAuthHeaders();
+
 
     let cloudData;
     try {
-      const resp = await fetch(`${this.apiBaseUrl}/api/classification-rules/${this.userId}`, { headers: authHeaders });
+      const resp = await this._request(`${this.apiBaseUrl}/api/classification-rules/${this.userId}`);
       if (!resp.ok) throw new Error('拉取失败');
       cloudData = await resp.json();
     } catch {
@@ -1026,9 +1081,9 @@ export class DataSync {
 
     if (!cloudUpdatedAt) {
       // 云端无规则，推送本地
-      const resp = await fetch(`${this.apiBaseUrl}/api/classification-rules/${this.userId}`, {
+      const resp = await this._request(`${this.apiBaseUrl}/api/classification-rules/${this.userId}`, {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json', ...authHeaders },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(classificationOverrides)
       });
       if (!resp.ok) return { action: 'skip', message: `推送分类规则失败: ${resp.status}` };
@@ -1044,9 +1099,9 @@ export class DataSync {
     }
 
     // 本地更新或相同，推送
-    const resp = await fetch(`${this.apiBaseUrl}/api/classification-rules/${this.userId}`, {
+    const resp = await this._request(`${this.apiBaseUrl}/api/classification-rules/${this.userId}`, {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json', ...authHeaders },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(classificationOverrides)
     });
     if (!resp.ok) return { action: 'skip', message: `推送分类规则失败: ${resp.status}` };
@@ -1057,11 +1112,11 @@ export class DataSync {
   // 双向同步规则引擎规则
   async syncRules() {
     await this.initUserId();
-    const authHeaders = await this._getAuthHeaders();
+
 
     let cloudData;
     try {
-      const resp = await fetch(`${this.apiBaseUrl}/api/rules/${this.userId}`, { headers: authHeaders });
+      const resp = await this._request(`${this.apiBaseUrl}/api/rules/${this.userId}`);
       if (!resp.ok) throw new Error('拉取失败');
       cloudData = await resp.json();
     } catch {
@@ -1074,9 +1129,9 @@ export class DataSync {
 
     if (!cloudUpdatedAt) {
       // 云端无规则，推送本地
-      const resp = await fetch(`${this.apiBaseUrl}/api/rules/${this.userId}`, {
+      const resp = await this._request(`${this.apiBaseUrl}/api/rules/${this.userId}`, {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json', ...authHeaders },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ rules: localRulesJson })
       });
       if (!resp.ok) return { action: 'skip', message: `推送规则失败: ${resp.status}` };
@@ -1091,9 +1146,9 @@ export class DataSync {
     }
 
     // 本地更新或相同，推送
-    const resp = await fetch(`${this.apiBaseUrl}/api/rules/${this.userId}`, {
+    const resp = await this._request(`${this.apiBaseUrl}/api/rules/${this.userId}`, {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json', ...authHeaders },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ rules: localRulesJson })
     });
     if (!resp.ok) return { action: 'skip', message: `推送规则失败: ${resp.status}` };

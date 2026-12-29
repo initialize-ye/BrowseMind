@@ -5,7 +5,7 @@
   "main": "background.js",
   "scripts": {
     "build": "node build.js",
-    "test": "node test_frontend.js"
+    "test": "node test_frontend.js && node --test test_sync.cjs"
   },
   "keywords": [],
   "author": "",

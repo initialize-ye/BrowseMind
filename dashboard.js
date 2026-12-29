@@ -2,7 +2,7 @@
 /* global Chart */
 
 import { DataProcessor, WebsiteClassifier, StatisticsAnalyzer, LocalAdvancedAnalyzer, HabitScorer, sanitizeBrowsingRecords, mergeBrowsingRecords, withBrowsingDataLock } from './dataProcessor.js';
-import { DataSync, getPreferences, escapeHtml, validateBrowsingData, fetchWithRetry, formatDuration, authFetch, clearAuthTokenCache, DEFAULT_API_BASE_URL, DEFAULT_PREFERENCES, normalizeApiBaseUrl, isInsecureApiBaseUrl, formatDiagnosisText, renderDiagnosisHtml, describeSyncFailure } from './dataSync.js';
+import { DataSync, getPreferences, escapeHtml, validateBrowsingData, formatDuration, authFetch, safeBase, bindAccess, disconnected, DEFAULT_API_BASE_URL, DEFAULT_PREFERENCES, normalizeApiBaseUrl, formatDiagnosisText, renderDiagnosisHtml, describeSyncFailure } from './dataSync.js';
 import { prefersReducedMotion, chartAnimation, todayString, toLocalDate, extractDomain, calculateDailyTrend, getChartPalette, invalidateChartPalette, getChartPaletteWithAlpha, applyAccentColor, getCategoryColors, CATEGORY_MAP, GOAL_TYPE_NAMES, getGridColor, showConfirm, setupModalFocusTrap, teardownModalFocusTrap, renderAIReport, destroyAIReportChart, renderBlackholesToContainer, setClassifier } from './shared.js';
 
 setClassifier(WebsiteClassifier);
@@ -398,8 +398,7 @@ async function initDataSync() {
 }
 
 // ==================== 服务器接入认证 ====================
-// AUTH_BOOTSTRAP_TOKEN 只保存在 chrome.storage.local（不会进入 getPreferences，
-// 因此也不会随云端设置同步被上传）。用它换取服务端签发的 X-Auth-Token。
+// 接入密钥仅用于此次换取令牌。
 function setServerAuthStatus(message, kind = 'muted') {
   const el = document.getElementById('serverAuthStatus');
   if (!el) return;
@@ -407,17 +406,26 @@ function setServerAuthStatus(message, kind = 'muted') {
   el.style.color = kind === 'danger' ? 'var(--red)' : kind === 'success' ? 'var(--green)' : 'var(--muted)';
 }
 async function refreshServerAuthState() {
-  const { authToken, bootstrapToken } = await chrome.storage.local.get(['authToken', 'bootstrapToken']);
-  const input = document.getElementById('bootstrapTokenInput');
-  if (input) input.value = bootstrapToken || '';
-  if (authToken) {
-    setServerAuthStatus('已绑定访问令牌', 'success');
-  } else if (bootstrapToken) {
-    setServerAuthStatus('已保存接入密钥，但尚未绑定访问令牌', 'muted');
-  } else {
-    setServerAuthStatus('尚未绑定访问令牌', 'muted');
-  }
+  const { apiBaseUrl, authToken, syncConsentBase } = await chrome.storage.local.get(['apiBaseUrl', 'authToken', 'syncConsentBase']);
+  const bound = Boolean(apiBaseUrl && apiBaseUrl === syncConsentBase && authToken);
+  const auto = document.getElementById('autoSyncEnabledInput');
+  auto.disabled = !bound;
+  if (!bound) auto.checked = false;
+  document.getElementById('unbindServerBtn').disabled = !bound;
+  setServerAuthStatus(bound ? '已绑定：' + apiBaseUrl : '仅本地模式，未向服务器同步', bound ? 'success' : 'muted');
 }
+
+async function disconnectServer() {
+  clearTimeout(_autoSaveTimer);
+  await chrome.storage.local.set({ ...disconnected });
+  await chrome.storage.local.remove('bootstrapToken');
+  document.getElementById('bootstrapTokenInput').value = '';
+  _connectionCache = { result: null, diag: null, time: 0 };
+  dataSync = null;
+  await initDataSync();
+  await refreshServerAuthState();
+}
+
 async function bindServerAccess() {
   const button = document.getElementById('bindServerAuthBtn');
   const input = document.getElementById('bootstrapTokenInput');
@@ -429,23 +437,18 @@ async function bindServerAccess() {
   setButtonBusy(button, true, '绑定中...');
   setServerAuthStatus('正在向服务器领取访问令牌...', 'muted');
   try {
-    await initDataSync();
-    await dataSync.initUserId();
-    const response = await fetch(`${dataSync.apiBaseUrl}/api/auth/token`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Bootstrap-Token': key
-      },
-      body: JSON.stringify({ user_id: dataSync.userId })
-    });
-    const result = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(result.detail || `绑定失败（HTTP ${response.status}）`);
-    if (!result.token) throw new Error('服务器没有返回访问令牌');
-
-    await chrome.storage.local.set({ bootstrapToken: key, authToken: result.token });
-    dataSync._authToken = result.token;
-    clearAuthTokenCache();
+    const base = safeBase(document.getElementById('apiBaseUrlInput').value);
+    if (!await showConfirm('绑定 ' + base + '？绑定后将连接该服务器。同步时会上传网址路径、标题、访问时间、时长、分类、偏好与规则，不含查询参数、文件和笔记。自动同步需另行开启。', { okLabel: '确认绑定' })) {
+      await refreshServerAuthState();
+      return;
+    }
+    clearTimeout(_autoSaveTimer);
+    document.getElementById('apiBaseUrlInput').value = base;
+    await chrome.storage.local.set({ ...readPreferencesFromForm(), ...disconnected, apiBaseUrl: base });
+    const client = await initDataSync();
+    await client.initUserId();
+    await bindAccess(base, key, client.userId);
+    await refreshServerAuthState();
     _connectionCache = { result: null, diag: null, time: 0 };
     setServerAuthStatus('已绑定访问令牌，后续同步将使用该令牌', 'success');
     log('服务器访问令牌绑定成功');
@@ -453,6 +456,7 @@ async function bindServerAccess() {
     setServerAuthStatus(error.message || '绑定失败', 'danger');
     log(`绑定服务器访问令牌失败：${error.message || error}`);
   } finally {
+    input.value = '';
     setButtonBusy(button, false);
   }
 }
@@ -2637,7 +2641,12 @@ function autoSaveSettings() {
   _autoSaveTimer = setTimeout(async () => {
     try {
       const preferences = readPreferencesFromForm();
+      const { apiBaseUrl, syncConsentBase } = await chrome.storage.local.get(['apiBaseUrl', 'syncConsentBase']);
+      const changed = preferences.apiBaseUrl !== (apiBaseUrl || '');
+      if (changed) Object.assign(preferences, disconnected);
+      if (!syncConsentBase) preferences.autoSyncEnabled = false;
       await chrome.storage.local.set(preferences);
+      if (changed) await refreshServerAuthState();
       await initDataSync();
       showSettingsStatus('已自动保存');
       log(`设置已自动保存`);
@@ -2655,7 +2664,7 @@ function showSettingsStatus(text) {
   clearTimeout(_settingsStatusTimer);
   _settingsStatusTimer = setTimeout(() => el.classList.remove('visible'), 2000);
 }
-async function resetApiBaseUrl() { const button = document.getElementById('resetApiBtn'); setButtonBusy(button, true, '恢复中...'); try { await chrome.storage.local.set({ ...DEFAULT_PREFERENCES }); await initDataSync(); await loadPreferences(); setNote('已恢复默认插件设置', 'success'); log('已恢复默认插件设置'); await refreshDashboard(); } finally { setButtonBusy(button, false); } }
+async function resetApiBaseUrl() { const button = document.getElementById('resetApiBtn'); setButtonBusy(button, true, '恢复中...'); try { clearTimeout(_autoSaveTimer); await chrome.storage.local.set({ ...DEFAULT_PREFERENCES, ...disconnected }); await initDataSync(); await loadPreferences(); setNote('已恢复默认插件设置', 'success'); log('已恢复默认插件设置'); await refreshDashboard(); } finally { setButtonBusy(button, false); } }
 async function testApiConnection() { const button = document.getElementById('testApiBtn'); setButtonBusy(button, true, '测试中...'); try { await initDataSync(); const connected = await dataSync.checkConnection(); _connectionCache = { result: connected, time: Date.now() }; setNote(connected ? '连接成功' : '连接失败，请检查云服务器服务', connected ? 'success' : 'danger'); log(connected ? '后端连接测试成功' : '后端连接测试失败'); } finally { setButtonBusy(button, false); } }
 
 // 渲染通知历史列表
@@ -2972,6 +2981,13 @@ document.getElementById('domainList')?.addEventListener('click', (e) => {
 });
 document.getElementById('closeDomainDetail')?.addEventListener('click', () => { const m = document.getElementById('domainDetailModal'); m.style.display = 'none'; if (m._escHandler) { document.removeEventListener('keydown', m._escHandler); m._escHandler = null; } });
 document.getElementById('domainDetailModal')?.addEventListener('click', (e) => { if (e.target === e.currentTarget) { e.currentTarget.style.display = 'none'; if (e.currentTarget._escHandler) { document.removeEventListener('keydown', e.currentTarget._escHandler); e.currentTarget._escHandler = null; } } });
+document.getElementById('unbindServerBtn').addEventListener('click', disconnectServer);
+document.getElementById('apiBaseUrlInput').addEventListener('input', () => {
+  document.getElementById('autoSyncEnabledInput').checked = false;
+  document.getElementById('autoSyncEnabledInput').disabled = true;
+  document.getElementById('bootstrapTokenInput').value = '';
+  chrome.storage.local.set({ ...disconnected }).then(refreshServerAuthState);
+});
 document.querySelectorAll('[data-pref]').forEach(el => {
   const evt = el.type === 'checkbox' ? 'change' : (el.tagName === 'SELECT' ? 'change' : 'input');
   el.addEventListener(evt, autoSaveSettings);

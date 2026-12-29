@@ -85,6 +85,11 @@ chrome.runtime.onInstalled.addListener(async () => {
     log('BrowseMind 已安装');
     // 不再生成“客户端自报 token”。访问令牌由服务端在仪表盘
     //「设置 → 服务器接入认证」中用 AUTH_BOOTSTRAP_TOKEN 签发并存入 authToken。
+    await chrome.storage.local.remove('bootstrapToken');
+    const binding = await chrome.storage.local.get(['apiBaseUrl', 'syncConsentBase']);
+    if (!binding.syncConsentBase || binding.syncConsentBase !== binding.apiBaseUrl) {
+      await chrome.storage.local.remove(['authToken', 'autoSyncEnabled', 'syncConsentBase']);
+    }
     await migrateOrCreateRules();
     collectHistoryData();
     createContextMenus();
@@ -1366,7 +1371,7 @@ async function showNotification(type, message) {
 
 async function getDataSync() {
   const preferences = await getPreferences();
-  return new DataSync(preferences.apiBaseUrl);
+  return new DataSync(preferences.apiBaseUrl, true);
 }
 
 async function scheduleAutoSync() {
