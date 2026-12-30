@@ -110,6 +110,14 @@ export function isTrackableTabUrl(url) {
 /**
  * 数据清洗：提取域名、去重、分组
  */
+export function analysisWindow(records, days, now = Date.now()) {
+  const end = new Date(now);
+  const start = new Date(now);
+  start.setHours(0, 0, 0, 0);
+  start.setDate(start.getDate() - Math.max(1, Math.trunc(days) || 7) + 1);
+  return records.filter(r => r.visitTime >= start.getTime() && r.visitTime <= end.getTime());
+}
+
 export class DataProcessor {
   constructor(rawData) {
     this.rawData = rawData;
@@ -264,7 +272,6 @@ export class WebsiteClassifier {
   // 路径级分类规则：域名 + 路径前缀 → 分类
   static PATH_RULES = [
     { domain: 'youtube.com', path: '/feed/subscriptions', category: 'social' },
-    { domain: 'youtube.com', path: '/playlist', category: 'learning' },
     { domain: 'github.com', path: '/trending', category: 'learning' },
     { domain: 'github.com', path: '/explore', category: 'learning' },
     { domain: 'bilibili.com', path: '/cheese', category: 'learning' },
@@ -278,7 +285,12 @@ export class WebsiteClassifier {
   ];
 
   constructor(overrides = {}, feedback = {}) {
-    this.overrides = overrides; // { normalizedDomain: category, ... }
+    // 同一主域可能同时设置了父级和子域规则，具体的子域优先。
+    this.overrides = new Map();
+    for (const [raw, category] of Object.entries(overrides || {})) {
+      const domain = WebsiteClassifier.normalizeDomain(raw);
+      if (domain && WebsiteClassifier.CATEGORIES.includes(category)) this.overrides.set(domain, category);
+    }
     this.feedback = feedback; // { domain: { category, count, lastTime }, ... }
     this.rules = {
       learning: {
@@ -395,6 +407,13 @@ export class WebsiteClassifier {
         ]
       }
     };
+    // 先快速排除整组未命中的词表，再按原权重累计命中数。
+    for (const rule of Object.values(this.rules)) {
+      rule.strong = rule.strongKeywords.map(_keywordRegex);
+      rule.weak = rule.weakKeywords.map(_keywordRegex);
+      rule.anyStrong = new RegExp(rule.strong.map(re => re.source).join('|'), 'i');
+      rule.anyWeak = new RegExp(rule.weak.map(re => re.source).join('|'), 'i');
+    }
     // 分类最低置信度分数 — 低于此值归为 'other'
     this.minimumScore = 28;
     // 需特殊处理的模糊域名 — 内容平台需根据标题二次判断
@@ -431,28 +450,34 @@ export class WebsiteClassifier {
       matchedBy.push('domain');
     }
 
-    // 主机名关键词匹配 — 如 'news.' 前缀
-    if (this.includesAny(hostname, rule.strongKeywords)) {
+    // 已计入固定域名的站点不再重复计算品牌词。嵌在其他站点中的域名也不算。
+    if (!score && !/\.(?:com|org|net|cn|io)\./.test(hostname) && rule.anyStrong.test(hostname)) {
       score += 45;
       matchedBy.push('hostname');
     }
 
     // 标题强关键词 — 每命中一个加 28 分，上限 60
-    const strongTitleHits = (rule.strongKeywords || []).filter(keyword => matchesKeyword(title, keyword)).length;
+    let strongTitleHits = 0;
+    if (rule.anyStrong.test(title)) {
+      for (const re of rule.strong) if (re.test(title) && ++strongTitleHits === 3) break;
+    }
     if (strongTitleHits) {
       score += Math.min(60, strongTitleHits * 28);
       matchedBy.push('title');
     }
 
     // 标题弱关键词 — 每命中一个加 12 分，上限 30
-    const weakTitleHits = (rule.weakKeywords || []).filter(keyword => matchesKeyword(title, keyword)).length;
+    let weakTitleHits = 0;
+    if (rule.anyWeak.test(title)) {
+      for (const re of rule.weak) if (re.test(title) && ++weakTitleHits === 3) break;
+    }
     if (weakTitleHits) {
       score += Math.min(30, weakTitleHits * 12);
       matchedBy.push('title');
     }
 
     // 路径关键词 — URL 路径中包含关键词
-    if (path && this.includesAny(path, rule.strongKeywords)) {
+    if (path && rule.anyStrong.test(path)) {
       score += 18;
       matchedBy.push('path');
     }
@@ -464,10 +489,9 @@ export class WebsiteClassifier {
     const source = url || domain || '';
     try {
       const urlObj = source.includes('://') ? new URL(source) : new URL(`https://${source}`);
-      return {
-        hostname: WebsiteClassifier.normalizeDomain(urlObj.hostname),
-        path: `${urlObj.pathname || ''} ${urlObj.search || ''}`.toLowerCase()
-      };
+      let path = urlObj.pathname;
+      try { path = decodeURI(path); } catch { /* 保留不完整的转义 */ }
+      return { hostname: WebsiteClassifier.normalizeDomain(urlObj.hostname), path: path.toLowerCase() };
     } catch {
       return { hostname: WebsiteClassifier.normalizeDomain(domain), path: '' };
     }
@@ -475,8 +499,17 @@ export class WebsiteClassifier {
 
   // 对模糊域名（youtube/bilibili/reddit 等）根据标题关键词调整分类得分
   applyAmbiguousOverrides(scores, hostname, title) {
+    const video = ['youtube.com', 'youtu.be', 'bilibili.com'].some(d => this.matchesDomain(hostname, d));
+    const discussion = ['reddit.com', 'zhihu.com', 'medium.com'].some(d => this.matchesDomain(hostname, d));
+    if (this.matchesDomain(hostname, 'github.com')) {
+      scores.coding.score += 80;
+      scores.coding.matchedBy.push('platform');
+    }
+    if (!video && !discussion) return;
     const isVideoLearning = this.includesAny(title, [
-      'tutorial', 'course', 'lesson', 'lecture', 'how to', 'learn', '教程', '课程', '学习', '讲解', '公开课'
+      '考研', '真题', '精讲', '讲义', '期末复习', '公开课', '高等数学', '线性代数', '数据结构', '计算机组成原理',
+      '微积分', '听力练习', '词汇课', 'tutorials', 'lectures', 'calculus',
+      'tutorial', 'course', 'lesson', 'lecture', 'how to', 'learn', '教程', '课程', '学习', '讲解'
     ]);
     const isTechnical = this.includesAny(title, [
       'github', 'code', 'api', 'sdk', 'programming', 'javascript', 'python', 'react', 'vue', 'docker',
@@ -484,46 +517,47 @@ export class WebsiteClassifier {
     ]);
 
     // 视频学习标题 → 提升 learning 分（技术内容 +130，非技术 +110），降低 entertainment 分
-    if ((this.matchesDomain(hostname, 'youtube.com') || this.matchesDomain(hostname, 'bilibili.com')) && isVideoLearning) {
+    const gameplay = /游戏攻略|通关攻略|上分|连招|实况|gameplay|walkthrough/i.test(title);
+    if (video && isVideoLearning && (!gameplay || isTechnical)) {
       scores.learning.score += isTechnical ? 130 : 110;
       scores.learning.matchedBy.push('ambiguous-title');
-      scores.entertainment.score = Math.max(0, scores.entertainment.score - 35);
+      scores.entertainment.score = Math.min(85, Math.max(0, scores.entertainment.score - 35));
     }
 
     // 技术讨论标题 → 提升 learning 分 +120，降低 social 分
-    if ((this.matchesDomain(hostname, 'reddit.com') || this.matchesDomain(hostname, 'zhihu.com') || this.matchesDomain(hostname, 'medium.com')) && isTechnical) {
+    if (discussion && (isTechnical || isVideoLearning)) {
       scores.learning.score += 120;
       scores.learning.matchedBy.push('ambiguous-title');
       scores.social.score = Math.max(0, scores.social.score - 30);
     }
 
-    // GitHub 始终归为 coding
-    if (this.matchesDomain(hostname, 'github.com')) {
-      scores.coding.score += 80;
-      scores.coding.matchedBy.push('platform');
-    }
   }
 
   // 分类决策树：用户覆盖 > 路径规则 > 评分规则 > 模糊域名调整 > 反馈学习 > 最低置信度检查
   classifyDetailed(domain, title = '', url = '') {
-    const { hostname, path } = this.parseInput(domain, url);
-    const lowerTitle = (title || '').toLowerCase();
+    return this._classifyParsed(this.parseInput(domain, url), title);
+  }
+
+  _classifyParsed({ hostname, path }, title) {
+    const lowerTitle = String(title || '').toLowerCase();
 
     if (!hostname) {
       return { category: 'other', confidence: 0, matchedBy: 'none', reason: 'invalid-domain' };
     }
 
-    // Check user overrides first (exact domain or parent domain match)
-    for (const [overrideDomain, overrideCategory] of Object.entries(this.overrides)) {
-      if (this.matchesDomain(hostname, overrideDomain)) {
-        return { category: overrideCategory, confidence: 100, matchedBy: 'user-override', reason: overrideDomain };
+    for (let parent = hostname; parent; ) {
+      if (this.overrides.has(parent)) {
+        return { category: this.overrides.get(parent), confidence: 100, matchedBy: 'user-override', reason: parent };
       }
+      const dot = parent.indexOf('.');
+      if (dot < 0) break;
+      parent = parent.slice(dot + 1);
     }
 
     // Check path-level rules (domain + path prefix)
-    const urlPath = path.split(' ')[0] || ''; // strip query string
+    const urlPath = path;
     for (const rule of WebsiteClassifier.PATH_RULES) {
-      if (this.matchesDomain(hostname, rule.domain) && urlPath.startsWith(rule.path)) {
+      if (this.matchesDomain(hostname, rule.domain) && (urlPath === rule.path || urlPath.startsWith(rule.path + '/'))) {
         return { category: rule.category, confidence: 95, matchedBy: 'path-rule', reason: `${hostname}${rule.path}` };
       }
     }
@@ -536,7 +570,7 @@ export class WebsiteClassifier {
 
     // 反馈学习：被用户修正 3 次以上的域名，提升对应分类得分
     const fb = this.feedback[hostname];
-    if (fb && fb.count >= 3 && scores[fb.category]) {
+    if (fb && fb.count >= 3 && Object.hasOwn(scores, fb.category)) {
       scores[fb.category].score += 40;
       scores[fb.category].matchedBy.push('feedback');
     }
@@ -565,6 +599,21 @@ export class WebsiteClassifier {
   // 分类单个网站
   classify(domain, title = '', url = '') {
     return this.classifyDetailed(domain, title, url).category;
+  }
+
+  // 清洗与分类只解析一次 URL；不再同时持有两份加工后的访问对象。
+  classifyVisits(records) {
+    const visits = [];
+    for (const record of records) {
+      if (typeof record?.url !== 'string' || !/^https?:\/\//i.test(record.url)) continue;
+      const duration = Number(record.duration ?? 0);
+      if (!Number.isFinite(duration) || duration < 0 || duration > 86400 || !Number.isFinite(record.visitTime)) continue;
+      const parsed = this.parseInput('', record.url);
+      if (!parsed.hostname || parsed.hostname.includes('/')) continue;
+      const category = this._classifyParsed(parsed, record.title).category;
+      visits.push({ ...record, domain: parsed.hostname, category, duration, date: record.date || _toLocalDate(record.visitTime) });
+    }
+    return visits;
   }
 
   // 批量分类
@@ -614,8 +663,8 @@ export class StatisticsAnalyzer {
   _computeAll() {
     if (this._cache) return this._cache;
     const today = _toLocalDate(Date.now());
-    const categoryStats = {};
-    const todayCategoryStats = {};
+    const categoryStats = Object.create(null);
+    const todayCategoryStats = Object.create(null);
     const hourlyStats = Array(24).fill(0).map((_, hour) => ({ hour, duration: 0, visits: 0 }));
 
     for (const record of this.data) {

@@ -1,7 +1,7 @@
 // BrowseMind 仪表盘 - 数据可视化与分析工作台
 /* global Chart */
 
-import { DataProcessor, WebsiteClassifier, StatisticsAnalyzer, LocalAdvancedAnalyzer, HabitScorer, sanitizeBrowsingRecords, mergeBrowsingRecords, withBrowsingDataLock } from './dataProcessor.js';
+import { analysisWindow, WebsiteClassifier, StatisticsAnalyzer, LocalAdvancedAnalyzer, HabitScorer, sanitizeBrowsingRecords, mergeBrowsingRecords, withBrowsingDataLock } from './dataProcessor.js';
 import { DataSync, getPreferences, escapeHtml, validateBrowsingData, formatDuration, authFetch, safeBase, bindAccess, disconnected, DEFAULT_API_BASE_URL, DEFAULT_PREFERENCES, normalizeApiBaseUrl, formatDiagnosisText, renderDiagnosisHtml, describeSyncFailure } from './dataSync.js';
 import { prefersReducedMotion, chartAnimation, todayString, toLocalDate, extractDomain, calculateDailyTrend, getChartPalette, invalidateChartPalette, getChartPaletteWithAlpha, applyAccentColor, getCategoryColors, CATEGORY_MAP, GOAL_TYPE_NAMES, getGridColor, showConfirm, setupModalFocusTrap, teardownModalFocusTrap, renderAIReport, destroyAIReportChart, renderBlackholesToContainer, setClassifier } from './shared.js';
 
@@ -284,20 +284,7 @@ async function switchSidebarTab(tab, options = {}) {
     if ((!trendChart || !hourlyChart) && !_chartsRendering) {
       _chartsRendering = true;
       try {
-        const storage = await chrome.storage.local.get(['browsingData', 'classificationOverrides', 'classificationFeedback', 'analysisDays']);
-        const browsingData = validateBrowsingData(storage.browsingData);
-        if (browsingData.length) {
-          const processor = new DataProcessor(browsingData);
-          const cleanedData = processor.clean().getData();
-          const classifier = new WebsiteClassifier(storage.classificationOverrides || {}, storage.classificationFeedback || {});
-          const classifiedData = classifier.classifyBatch(cleanedData);
-          const analyzer = new StatisticsAnalyzer(classifiedData);
-          const analysisDays = Number(storage.analysisDays || DEFAULT_PREFERENCES.analysisDays);
-          const dailyTrend = calculateDailyTrend(classifiedData, analysisDays);
-          const hourlyDist = analyzer.getHourlyDistribution();
-          renderTrendChart(dailyTrend);
-          renderHourlyChart(hourlyDist);
-        }
+        await loadAnalytics();
       } finally {
         _chartsRendering = false;
       }
@@ -1698,12 +1685,13 @@ async function loadAdvancedInsights() {
     }
 
     // 后端不可用或无云端数据 — 使用本地离线分析
-    const { browsingData = [] } = await chrome.storage.local.get('browsingData');
+    const { browsingData = [], classificationOverrides, classificationFeedback } = await chrome.storage.local.get(['browsingData', 'classificationOverrides', 'classificationFeedback']);
     if (!browsingData.length) {
       renderAdvancedEmpty('暂无浏览数据，无法进行高级分析。');
       return;
     }
-    const cleanedData = new DataProcessor(browsingData).clean().getData();
+    const classifier = new WebsiteClassifier(classificationOverrides, classificationFeedback);
+    const cleanedData = classifier.classifyVisits(analysisWindow(browsingData, preferences.analysisDays));
     const localAnalyzer = new LocalAdvancedAnalyzer(preferences.blackholeThresholdMinutes);
     const analysis = localAnalyzer.analyzeAll(cleanedData, preferences.blackholeThresholdMinutes);
     renderBlackholes(analysis.blackholes);
@@ -1815,10 +1803,8 @@ async function renderProductivityPanel() {
   const data = validateBrowsingData(browsingData);
   if (data.length < 3) { container.innerHTML = '<div class="empty">积累几天数据后生成效率报告。</div>'; return; }
 
-  const processor = new DataProcessor(data);
-  const cleaned = processor.clean().getData();
   const classifier = new WebsiteClassifier(classificationOverrides, classificationFeedback);
-  const classified = classifier.classifyBatch(cleaned);
+  const classified = classifier.classifyVisits(data);
   const scorer = new HabitScorer(classified);
   const comparison = scorer.computeWeeklyComparison();
   const scoreHistory = scorer.computeScoreHistory(7);
@@ -2181,22 +2167,16 @@ async function loadAnalytics() {
     renderHourlyChart([]);
     return { count: 0, topCategoryText: '暂无本地浏览数据。' };
   }
-  const processor = new DataProcessor(browsingData);
-  const cleanedData = processor.clean().getData();
   const classificationOverrides = storage.classificationOverrides || {};
   const classificationFeedback = storage.classificationFeedback || {};
   const classifier = new WebsiteClassifier(classificationOverrides, classificationFeedback);
-  const classifiedData = classifier.classifyBatch(cleanedData);
-  const analyzer = new StatisticsAnalyzer(classifiedData);
+  const classifiedData = classifier.classifyVisits(browsingData);
+  const analysisDays = Number(storage.analysisDays || DEFAULT_PREFERENCES.analysisDays);
+  const windowedData = analysisWindow(classifiedData, analysisDays);
+  const analyzer = new StatisticsAnalyzer(windowedData);
   const categoryStats = analyzer.analyzeByCategory();
   const hourlyDist = analyzer.getHourlyDistribution();
-  const analysisDays = Number(storage.analysisDays || DEFAULT_PREFERENCES.analysisDays);
-  const dailyTrend = calculateDailyTrend(classifiedData, analysisDays);
-  // Window data to analysisDays for metrics display
-  const windowStart = new Date();
-  windowStart.setDate(windowStart.getDate() - analysisDays);
-  const windowStartStr = toLocalDate(windowStart);
-  const windowedData = classifiedData.filter(r => r.date >= windowStartStr);
+  const dailyTrend = calculateDailyTrend(windowedData, analysisDays);
   currentClassifiedData = classifiedData;
   renderMetrics(windowedData);
   renderCategoryList(categoryStats, classifier);
@@ -2705,10 +2685,7 @@ async function generateShareCard() {
   if (!browsingData.length) { setNote('暂无数据，无法生成分享卡片', 'danger'); return; }
 
   const classifier = new WebsiteClassifier(classificationOverrides, classificationFeedback);
-  const processor = new DataProcessor(browsingData);
-  const cleanedData = processor.clean().getData();
-  const classifiedData = classifier.classifyBatch(cleanedData);
-  const analyzer = new StatisticsAnalyzer(classifiedData);
+  const classifiedData = classifier.classifyVisits(browsingData);
 
   // 最近 7 天数据
   const sevenDaysAgo = Date.now() - 7 * 24 * 60 * 60 * 1000;

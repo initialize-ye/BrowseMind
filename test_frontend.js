@@ -72,7 +72,7 @@ function loadModule(filename, extraGlobals = {}, returnExpr) {
 }
 
 const dpExports = loadModule('dataProcessor.js', {},
-  '{ DataProcessor, WebsiteClassifier, StatisticsAnalyzer, LocalAdvancedAnalyzer, matchesKeyword, splitSpanByLocalMidnight, withBrowsingDataLock, isTrackableTabUrl, STORAGE_QUOTA_BYTES, BACKUP_MAX_SNAPSHOTS, BACKUP_BUDGET_BYTES, BACKUP_MIN_INTERVAL_MS, BACKUP_CHANGE_THRESHOLD, QUOTA_WARN_RATIO, QUOTA_CRITICAL_RATIO, estimateUtf8Bytes, estimateJsonBytes, computeRecordsChecksum, sanitizeBrowsingRecords, packRecordsForBackup, unpackRecordsFromBackup, buildBackupSnapshot, verifyBackupSnapshot, shouldCreateBackup, planBackupRetention, computeStorageLevel, mergeBrowsingRecords }');
+  '{ analysisWindow, DataProcessor, WebsiteClassifier, StatisticsAnalyzer, LocalAdvancedAnalyzer, matchesKeyword, splitSpanByLocalMidnight, withBrowsingDataLock, isTrackableTabUrl, STORAGE_QUOTA_BYTES, BACKUP_MAX_SNAPSHOTS, BACKUP_BUDGET_BYTES, BACKUP_MIN_INTERVAL_MS, BACKUP_CHANGE_THRESHOLD, QUOTA_WARN_RATIO, QUOTA_CRITICAL_RATIO, estimateUtf8Bytes, estimateJsonBytes, computeRecordsChecksum, sanitizeBrowsingRecords, packRecordsForBackup, unpackRecordsFromBackup, buildBackupSnapshot, verifyBackupSnapshot, shouldCreateBackup, planBackupRetention, computeStorageLevel, mergeBrowsingRecords }');
 const dsExports = loadModule('dataSync.js', {
   chrome, AbortSignal,
   fetch: () => Promise.resolve({ ok: true, json: () => Promise.resolve({}) }),
@@ -1462,6 +1462,25 @@ asyncTest('前台计时：窗口、同页加载、SPA、空闲、关闭与快速
   } finally {
     local._data = before;
   }
+});
+
+test('分类回归：混合平台、子域名、路径边界、品牌及中英文课程', () => {
+  const classifier = new dpExports.WebsiteClassifier();
+  for (const [url, title, category] of require('./classification-cases.json')) {
+    assertEqual(classifier.classify('', title, 'https://' + url), category, title);
+  }
+  const custom = new dpExports.WebsiteClassifier({ 'example.org': 'social', 'docs.example.org': 'learning' });
+  assertEqual(custom.classify('docs.example.org'), 'learning', '子域名优先');
+  assertEqual(custom.classify('example.org'), 'social', '主域名规则仍可用');
+});
+
+test('单次分类清洗保留原记录，七天范围只含今天及前六天', () => {
+  const now = new Date(2026, 5, 8, 12).getTime();
+  const rows = [1, 2, 8, 9].map(day => ({ url: 'https://example.org', visitTime: new Date(2026,5,day).getTime(), duration: 15 }));
+  const visits = new dpExports.WebsiteClassifier().classifyVisits([...rows, { ...rows[1], duration: -1 }, null]);
+  assertEqual(visits.length, 4, '清除负时长');
+  assertEqual(dpExports.analysisWindow(visits, 7, now).length, 2, '七天不含第八天和未来');
+  assertEqual(rows[0].category, undefined, '不修改原记录');
 });
 
 // ==================== Results ====================

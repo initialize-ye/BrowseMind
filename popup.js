@@ -1,7 +1,7 @@
 // BrowseMind Popup 脚本 - 展示浏览数据统计（图表增强版）
 /* global Chart */
 
-import { DataProcessor, WebsiteClassifier, StatisticsAnalyzer, LocalAdvancedAnalyzer, HabitScorer, isTrackableTabUrl, withBrowsingDataLock } from './dataProcessor.js';
+import { analysisWindow, WebsiteClassifier, StatisticsAnalyzer, LocalAdvancedAnalyzer, HabitScorer, isTrackableTabUrl, withBrowsingDataLock } from './dataProcessor.js';
 import { DataSync, getPreferences, escapeHtml, validateBrowsingData, formatDuration, authFetch, formatDiagnosisText, renderDiagnosisHtml, describeSyncFailure } from './dataSync.js';
 import { chartAnimation, todayString, toLocalDate, extractDomain, calculateDailyTrend, getChartPalette, invalidateChartPalette, getChartPaletteWithAlpha, applyAccentColor, getCategoryColors, CATEGORY_MAP, GOAL_TYPE_NAMES, renderBlackholesToContainer, showConfirm, setupModalFocusTrap, teardownModalFocusTrap, renderAIReport, destroyAIReportChart, setClassifier } from './shared.js';
 
@@ -388,13 +388,12 @@ async function loadData() {
     }
 
     // 数据处理和分类
-    const processor = new DataProcessor(browsingData);
-    const cleanedData = processor.clean().getData();
 
     const classificationOverrides = storage.classificationOverrides || {};
     const classificationFeedback = storage.classificationFeedback || {};
     const classifier = new WebsiteClassifier(classificationOverrides, classificationFeedback);
-    const classifiedData = classifier.classifyBatch(cleanedData);
+    const allVisits = classifier.classifyVisits(browsingData);
+    const classifiedData = analysisWindow(allVisits, preferences.analysisDays);
 
     // 统计分析
     const analyzer = new StatisticsAnalyzer(classifiedData);
@@ -419,7 +418,7 @@ async function loadData() {
     const stats = calculateStats(classifiedData);
 
     // 摘要卡片（今日 vs 昨日）
-    renderSummaryCard(classifiedData);
+    renderSummaryCard(allVisits);
 
     // 更新UI
     updateUI(stats, classifiedData, categoryStats, todayStats, classifier);
@@ -1261,13 +1260,14 @@ async function loadAdvancedAnalysis() {
     }
 
     // 后端不可用或无云端数据 — 使用本地离线分析
-    const { browsingData = [] } = await chrome.storage.local.get('browsingData');
+    const { browsingData = [], classificationOverrides, classificationFeedback } = await chrome.storage.local.get(['browsingData', 'classificationOverrides', 'classificationFeedback']);
     if (!browsingData.length) {
       displayAdvancedAnalysisEmptyState('暂无浏览数据，无法进行高级分析');
       return;
     }
     const preferences = await getPreferences();
-    const cleanedData = new DataProcessor(browsingData).clean().getData();
+    const classifier = new WebsiteClassifier(classificationOverrides, classificationFeedback);
+    const cleanedData = classifier.classifyVisits(analysisWindow(browsingData, preferences.analysisDays));
     const localAnalyzer = new LocalAdvancedAnalyzer(preferences.blackholeThresholdMinutes);
     const analysis = localAnalyzer.analyzeAll(cleanedData, preferences.blackholeThresholdMinutes);
     displayBlackholes(analysis.blackholes);
