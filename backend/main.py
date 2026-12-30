@@ -54,7 +54,7 @@ from schemas import (
 from ai_analyzer import AIAnalyzer
 from advanced_analyzer import AdvancedAnalyzer
 
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.5.0"
 
 # 创建 FastAPI 应用
 app = FastAPI(
