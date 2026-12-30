@@ -795,10 +795,10 @@ test('recordKey() creates consistent keys', () => {
   assertEqual(key1, key2, 'Same input should produce same key');
 });
 
-test('recordKey() buckets within 5 second window', () => {
+test('recordKey() keeps distinct visits within 5 seconds', () => {
   const key1 = bgContext.recordKey({ url: 'https://example.com', visitTime: 10000 });
   const key2 = bgContext.recordKey({ url: 'https://example.com', visitTime: 14999 });
-  assertEqual(key1, key2, 'Within 5s window should produce same key');
+  assert(key1 !== key2, '快速重访不应被去重');
 });
 
 test('recordKey() separates different windows', () => {
@@ -1410,6 +1410,57 @@ asyncTest('background 清理旧数据期间的新写入不会被旧快照覆盖'
   } finally {
     bgSandbox.createBackup = previousCreateBackup;
     local._data = previousData;
+  }
+});
+
+test('跨小时按实际秒数拆分，访问次数只计一次', () => {
+  const data = [{ visitTime: new Date(2026, 4, 3, 10, 59, 50).getTime(), duration: 80 }];
+  const hours = new dpContext.StatisticsAnalyzer(data).getHourlyDistribution();
+  assertEqual(hours[10].duration, 10, '前十秒');
+  assertEqual(hours[11].duration, 70, '后七十秒');
+  assertEqual(hours.reduce((n, h) => n + h.visits, 0), 1, '不重复计数');
+});
+
+asyncTest('前台计时：窗口、同页加载、SPA、空闲、关闭与快速重访', async () => {
+  const local = chrome.storage.local;
+  const before = local._data;
+  const events = {};
+  const listen = name => ({ addListener(fn) { events[name] = fn; } });
+  const tab = { id: 41, windowId: 7, active: true, url: 'https://example.test/a', title: 'A' };
+  const origin = new Date(2026, 3, 4, 12).getTime();
+  let now = origin;
+  const fake = {
+    ...chrome,
+    tabs: { ...chrome.tabs, get: async () => tab, query: async () => [tab],
+      onActivated: listen('activate'), onUpdated: listen('update'), onRemoved: listen('close') },
+    windows: { ...chrome.windows, WINDOW_ID_NONE: -1, onFocusChanged: listen('focus'),
+      get: async id => ({ id, focused: id === 7 }), getLastFocused: async () => ({ id: 7, focused: true }) },
+    idle: { queryState: async () => 'active', onStateChanged: listen('idle') }
+  };
+  const sandbox = { ...bgSandbox, chrome: fake, Date: class extends Date { static now() { return now; } } };
+  local._data = { minVisitDurationSeconds: 1, browsingData: [], dataHealth: { lastIntegrityCheckAt: now } };
+  try {
+    vm.createContext(sandbox);
+    vm.runInContext(bgCode, sandbox);
+    await vm.runInContext('trackingQueue', sandbox);
+    const event = (seconds, fn, ...args) => { now = origin + seconds * 1000; return events[fn](...args); };
+    await event(1, 'update', 41, { status: 'complete' }, { ...tab, title: 'Fresh' });
+    await event(2, 'update', 88, { status: 'complete' }, { ...tab, id: 88, windowId: 8 });
+    const change = event(3, 'update', 41, { url: 'https://example.test/b' }, { ...tab, url: 'https://example.test/b' });
+    const back = event(4, 'update', 41, { url: tab.url }, tab);
+    await Promise.all([change, back]);
+    await event(7, 'idle', 'idle');
+    await event(13, 'update', 41, { status: 'complete' }, tab);
+    await event(21, 'idle', 'active');
+    await event(23, 'focus', -1);
+    await event(29, 'focus', 7);
+    await event(33, 'close', 41);
+    await sandbox.flushPendingRecords();
+    assertEqual(local._data.browsingData.map(x => x.duration).join(','), '3,1,3,2,4', '只计前台，使用事件时间');
+    assertEqual(local._data.browsingData[0].title, 'Fresh', '完成加载仅刷新标题');
+    assertEqual(local._data._activeTab, undefined, '已关闭标签结束计时');
+  } finally {
+    local._data = before;
   }
 });
 

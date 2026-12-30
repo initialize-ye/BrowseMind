@@ -641,9 +641,17 @@ export class StatisticsAnalyzer {
         todayCategoryStats[category].domains.add(record.domain);
       }
 
-      // 小时分布
-      hourlyStats[hour].duration += duration;
+      // 一次访问只计一次；跨小时的秒数分配给实际经过的时段。
+      if (!Number.isFinite(hour)) continue;
       hourlyStats[hour].visits++;
+      let remaining = Math.min(86400, Number(duration) || 0);
+      const cursor = new Date(record.visitTime);
+      while (remaining > 0) {
+        const seconds = Math.min(remaining, 3600 - cursor.getMinutes() * 60 - cursor.getSeconds());
+        hourlyStats[cursor.getHours()].duration += seconds;
+        remaining -= seconds;
+        cursor.setTime(cursor.getTime() + seconds * 1000);
+      }
     }
 
     // 计算占比

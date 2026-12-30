@@ -43,7 +43,6 @@ function getCachedClassifier(overrides = {}, feedback = {}) {
 
 let _autoSyncTimer = null;
 let _isAutoSyncing = false;
-let _recentRecordKeys = null; // Set-based dedup cache for addBrowsingRecord
 
 // 存储当前活跃标签的信息
 let _activeTab = {
@@ -305,128 +304,102 @@ async function getSharedContext() {
   }
 }
 
-// 专注模式辅助：判断标签页是否为 focus.html
-async function _isFocusPageTab(tabId) {
-  try {
-    const tab = await chrome.tabs.get(tabId);
-    const focusUrl = chrome.runtime.getURL('focus.html');
-    return tab.url === focusUrl || tab.url?.startsWith(focusUrl + '?');
-  } catch { return false; }
-}
-
 // 从 URL 提取域名（background 内使用，不依赖 shared.js）
 function _extractDomain(url) {
   try { return new URL(url).hostname.replace(/^www\./, ''); } catch { return ''; }
 }
 
-// 监听标签页激活（用户切换标签）
-chrome.tabs.onActivated.addListener(async (activeInfo) => {
-  try {
-    // 专注模式防切页：非 focus.html 标签自动切回
-    if (_focusSession.active && _focusSession.focusTabId) {
-      const isFocusPage = await _isFocusPageTab(activeInfo.tabId);
-      if (!isFocusPage) {
-        const switchedTab = await chrome.tabs.get(activeInfo.tabId).catch(() => null);
-        const domain = switchedTab?.url ? _extractDomain(switchedTab.url) : '';
-        recordFocusInterruption(domain);
-        const prefs = await getCachedPreferences();
-        if (prefs.focusLockEnabled !== false) {
-          await chrome.tabs.update(_focusSession.focusTabId, { active: true }).catch(() => {});
-          await showNotification('warning', '专注中！已切回倒计时页面');
-        }
-        return;
-      }
-    }
-    const ctx = await getSharedContext();
-    await saveTabDuration(ctx);
-    const tab = await chrome.tabs.get(activeInfo.tabId);
-    startTrackingTab(tab);
-    await checkTabIntervention(tab, ctx);
-  } catch (e) {
-    console.warn('onActivated 处理失败:', e);
-  }
-});
-
-// 监听标签页更新（URL变化）
-chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
-  try {
-    if (changeInfo.status === 'complete' && tab.active) {
-      const ctx = await getSharedContext();
-      await saveTabDuration(ctx);
-      startTrackingTab(tab);
-      await checkTabIntervention(tab, ctx);
-    }
-  } catch (e) {
-    console.warn('onUpdated 处理失败:', e);
-  }
-});
-
-// 监听窗口焦点变化
-chrome.windows.onFocusChanged.addListener(async (windowId) => {
-  try {
-    if (windowId === chrome.windows.WINDOW_ID_NONE) {
-      const ctx = await getSharedContext();
-      await saveTabDuration(ctx);
-      _clearActiveTab();
-    } else {
-      const [tab] = await chrome.tabs.query({ active: true, windowId });
-      if (tab) {
-        // 专注模式防切页
-        if (_focusSession.active && _focusSession.focusTabId) {
-          const isFocusPage = await _isFocusPageTab(tab.id);
-          if (!isFocusPage) {
-            const domain = tab.url ? _extractDomain(tab.url) : '';
-            recordFocusInterruption(domain);
-            const prefs = await getCachedPreferences();
-            if (prefs.focusLockEnabled !== false) {
-              await chrome.tabs.update(_focusSession.focusTabId, { active: true }).catch(() => {});
-              await showNotification('warning', '专注中！已切回倒计时页面');
-            }
-            return;
-          }
-        }
-        const ctx = await getSharedContext();
-        // 在 Chrome 多个窗口之间切换时，先结算旧窗口的停留时间再追踪新窗口；
-        // 否则 startTrackingTab 会直接覆盖 _activeTab，丢掉上一段浏览时间。
-        await saveTabDuration(ctx);
-        startTrackingTab(tab);
-        await checkTabIntervention(tab, ctx);
-      }
-    }
-  } catch (e) {
-    console.warn('onFocusChanged 处理失败:', e);
-  }
-});
-
-// ==================== 空闲检测 ====================
-// 用户离开电脑（idle / locked）时先结算再停止计时；回到 active 且 Chrome
-// 仍在前台时，才重新开始追踪，避免在后台应用里继续计时。
-try {
-  if (chrome.idle?.setDetectionInterval) {
-    chrome.idle.setDetectionInterval(IDLE_DETECTION_SECONDS);
-  }
-  chrome.idle?.onStateChanged?.addListener(async (state) => {
-    try {
-      if (state === 'active') {
-        const win = await chrome.windows.getLastFocused({ windowTypes: ['normal'] });
-        if (!win || !win.focused) return;
-        const [tab] = await chrome.tabs.query({ active: true, windowId: win.id });
-        if (tab) startTrackingTab(tab);
-        return;
-      }
-      const ctx = await getSharedContext();
-      await saveTabDuration(ctx);
-      _clearActiveTab();
-    } catch (e) {
-      console.warn('idle 状态处理失败:', e);
-    }
-  });
-} catch (e) {
-  console.warn('idle 监听注册失败:', e);
+// 所有前台切换共用一个队列，用事件到达时间结算，避免等待 Chrome API 期间重复计时。
+let trackingQueue = Promise.resolve();
+let trackingPaused = false;
+function queueTracking(fn) {
+  const at = Date.now();
+  trackingQueue = trackingQueue.then(() => fn(at)).catch(e => console.warn('计时切换失败:', e));
+  return trackingQueue;
 }
 
+async function transitionTab(tab, at) {
+  if (trackingPaused || tab?.incognito || !isTrackableTabUrl(tab?.url)) tab = null;
+  if (tab && _activeTab.tabId === tab.id && _activeTab.url === tab.url) {
+    if (tab.title && tab.title !== _activeTab.title) {
+      _activeTab.title = tab.title;
+      _persistActiveTab();
+    }
+    return;
+  }
+  if (!tab && !_activeTab.url) return;
+  const ctx = await getSharedContext();
+  await saveTabDuration(ctx, at);
+  startTrackingTab(tab, at);
+  if (tab) await checkTabIntervention(tab, ctx);
+}
+
+async function activateForeground(tab, at) {
+  if (trackingPaused || !tab || !tab.active) return;
+  if (_focusSession.active && _focusSession.focusTabId && tab.id !== _focusSession.focusTabId) {
+    recordFocusInterruption(tab.url ? _extractDomain(tab.url) : '');
+    const prefs = await getCachedPreferences();
+    if (prefs.focusLockEnabled !== false) {
+      await transitionTab(null, at);
+      await chrome.tabs.update(_focusSession.focusTabId, { active: true }).catch(() => {});
+      await showNotification('warning', '专注中！已切回倒计时页面');
+      return;
+    }
+  }
+  await transitionTab(tab, at);
+}
+
+chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {
+  const win = chrome.windows.get(windowId).catch(() => null);
+  const tab = chrome.tabs.get(tabId).catch(() => null);
+  return queueTracking(async at => {
+    if (!(await win)?.focused) return;
+    const current = await tab;
+    if (current) await activateForeground(current, at);
+    else await transitionTab(null, at);
+  });
+});
+
+chrome.tabs.onUpdated.addListener((id, change, tab) => {
+  if (!tab.active || !(change.url || change.title || change.status === 'complete')) return;
+  const win = chrome.windows.get(tab.windowId).catch(() => null);
+  return queueTracking(async at => {
+    if (!(await win)?.focused || trackingPaused) return;
+    if (change.title && !change.url && change.status !== 'complete' && _activeTab.tabId !== id) return;
+    await transitionTab(tab, at);
+  });
+});
+
+chrome.tabs.onRemoved.addListener(id => queueTracking(async at => {
+  if (_activeTab.tabId === id) await transitionTab(null, at);
+}));
+
+chrome.windows.onFocusChanged.addListener(windowId => {
+  const lost = windowId === chrome.windows.WINDOW_ID_NONE;
+  const tabs = lost ? null : chrome.tabs.query({ active: true, windowId }).catch(() => []);
+  return queueTracking(async at => {
+    const tab = lost ? null : (await tabs)[0];
+    if (tab) await activateForeground(tab, at);
+    else await transitionTab(null, at);
+  });
+});
+
+async function resumeForeground(at) {
+  const win = await chrome.windows.getLastFocused({ windowTypes: ['normal'] });
+  if (!win?.focused) return transitionTab(null, at);
+  const [tab] = await chrome.tabs.query({ active: true, windowId: win.id });
+  await transitionTab(tab, at);
+}
+
+chrome.idle?.setDetectionInterval?.(IDLE_DETECTION_SECONDS);
+chrome.idle?.onStateChanged?.addListener(state => queueTracking(async at => {
+  trackingPaused = state !== 'active';
+  if (trackingPaused) await transitionTab(null, at);
+  else await resumeForeground(at);
+}));
+
 // 开始追踪标签页
-function startTrackingTab(tab) {
+function startTrackingTab(tab, at = Date.now()) {
   if (!tab || !tab.url || !isTrackableTabUrl(tab.url)) {
     // 切换到 chrome://、扩展自身页面或无效 URL 时，必须清掉旧活动标签，
     // 否则之后会把这部分时间误记到上一个网站。
@@ -436,9 +409,10 @@ function startTrackingTab(tab) {
 
   _activeTab = {
     tabId: tab.id,
+    windowId: tab.windowId,
     url: tab.url,
     title: tab.title,
-    startTime: Date.now()
+    startTime: at
   };
   _persistActiveTab();
 }
@@ -478,12 +452,12 @@ async function checkTabIntervention(tab, ctx) {
 }
 
 // 保存标签页停留时间（可接收预读的共享上下文）
-async function saveTabDuration(ctx) {
+async function saveTabDuration(ctx, at = Date.now()) {
   if (!_activeTab.startTime || !_activeTab.url) return;
 
   const preferences = ctx?.preferences || await getPreferences();
-  const duration = Math.floor((Date.now() - _activeTab.startTime) / 1000); // 秒
-  if (duration < preferences.minVisitDurationSeconds) return;
+  const duration = Math.floor((at - _activeTab.startTime) / 1000); // 秒
+  if (duration <= 0 || duration < preferences.minVisitDurationSeconds) return;
 
   const stored = ctx?.classificationOverrides != null
     ? { classificationOverrides: ctx.classificationOverrides, classificationFeedback: ctx.classificationFeedback }
@@ -511,24 +485,11 @@ async function saveTabDuration(ctx) {
   }
 }
 
-// 构建记录指纹键（5秒窗口内视为同一条）
+// 同一网址可以在 5 秒内重访。只去重完全相同的起点，和同步端一致。
 function recordKey(r) {
-  const bucket = Math.floor(r.visitTime / 5000) * 5000;
-  return r.url + '|' + bucket;
+  return r.url + '|' + Math.floor(r.visitTime);
 }
 
-// 初始化记录指纹缓存
-async function ensureRecordCache(browsingData) {
-  if (!_recentRecordKeys) {
-    if (!browsingData) {
-      const { browsingData: data = [] } = await chrome.storage.local.get('browsingData');
-      browsingData = data;
-    }
-    _recentRecordKeys = new Set(browsingData.map(recordKey));
-  }
-}
-
-// 添加浏览记录到存储（O(1) 去重，保留由 cleanOldData alarm 处理）
 // 写入缓冲：批量合并多次写入为一次 storage.set
 let _pendingRecords = [];
 let _flushTimer = null;
@@ -536,11 +497,6 @@ let _flushRetryCount = 0;
 const FLUSH_MAX_RETRIES = 5;
 
 async function addBrowsingRecord(record) {
-  await ensureRecordCache(null);
-  const key = recordKey(record);
-  if (_recentRecordKeys.has(key)) return;
-
-  _recentRecordKeys.add(key);
   _pendingRecords.push(record);
 
   // 50ms 内的多次写入合并为一次
@@ -568,7 +524,23 @@ async function flushPendingRecords() {
         updateDataHealth({ lastCorruptAt: Date.now(), lastCorruptReason: 'browsingData_not_array' }).catch(() => {});
         ensureDataIntegrity('flush').catch(e => console.warn('完整性检查失败:', e));
       }
-      base.push(...toFlush);
+      // 索引只覆盖本批待写入的起点，不在 worker 内长驻整份浏览历史。
+      const pending = new Map();
+      for (const record of toFlush) {
+        const key = recordKey(record);
+        if ((pending.get(key)?.duration ?? -1) < record.duration) pending.set(key, record);
+      }
+      const times = new Set([...pending.values()].map(r => Math.floor(r.visitTime)));
+      for (const previous of base) {
+        if (!pending.size) break;
+        if (!times.has(Math.floor(previous.visitTime))) continue;
+        const key = recordKey(previous);
+        const next = pending.get(key);
+        if (!next) continue;
+        if ((previous.duration || 0) < next.duration) Object.assign(previous, next);
+        pending.delete(key);
+      }
+      base.push(...pending.values());
       // 硬上限：超出时丢弃最旧的记录（必须告知用户）
       if (base.length > MAX_RECORDS) {
         const dropped = base.length - MAX_RECORDS;
@@ -807,7 +779,6 @@ async function _restoreFromBackupLocked(opts = {}) {
       const sanitized = sanitizeBrowsingRecords(verified.records);
       const merged = mergeBrowsingRecords(current, sanitized.records);
       await chrome.storage.local.set({ browsingData: merged.records });
-      _recentRecordKeys = null; // 去重缓存需按恢复后的数据重建
       await updateDataHealth({
         restoredAt: Date.now(),
         restoredReason: reason,
@@ -873,7 +844,6 @@ async function ensureDataIntegrity(reason = 'startup') {
 
       if (result.dropped > 0 || result.repaired > 0) {
         await chrome.storage.local.set({ browsingData: result.records });
-        _recentRecordKeys = null;
         await updateDataHealth({
           lastCorruptAt: Date.now(),
           lastCorruptReason: reason,
@@ -1044,12 +1014,17 @@ async function recoverActiveTab(t) {
 
   // 闸门 1：标签页已关闭、URL 已变化或已变成不可追踪页面时，丢弃旧状态，
   // 避免把关机/休眠期间的时间误记到某个旧网页。
-  if (!tab || tab.url !== t.url || !isTrackableTabUrl(t.url)) {
+  if (!tab || tab.incognito || tab.url !== t.url || !isTrackableTabUrl(t.url)) {
     _clearActiveTab();
     log('丢弃待恢复的活跃标签：标签页不存在或 URL 已变化');
     return;
   }
 
+  const win = await chrome.windows.get(tab.windowId).catch(() => null);
+  if (trackingPaused || !tab.active || !win?.focused) {
+    _clearActiveTab();
+    return;
+  }
   const now = Date.now();
   const rawDuration = Math.max(0, Math.floor((now - t.startTime) / 1000));
   // 闸门 2：最多补记 30 分钟，避免关机 10 小时后被记成 10 小时浏览。
@@ -1075,22 +1050,26 @@ async function recoverActiveTab(t) {
     log(`恢复停留时间已截断：${rawDuration}s → ${MAX_RECOVER_SECONDS}s`);
   }
 
-  // 仅当标签仍是所在窗口的前台标签、且该窗口有焦点时才继续追踪；
-  // 否则等下一次 onActivated / onFocusChanged 再开始，防止后台空转计时。
-  let win = null;
-  try { win = await chrome.windows.get(t.windowId); } catch {}
-  if (tab.active && win && win.focused) {
-    _activeTab = { ...t, title: tab.title || t.title, startTime: now };
-    _persistActiveTab();
-    log('已恢复活跃标签状态，已刷新停留时间');
-  } else {
-    _clearActiveTab();
-  }
+  _activeTab = { ...t, windowId: tab.windowId, title: tab.title || t.title, startTime: now };
+  _persistActiveTab();
 }
 
-chrome.storage.local.get('_activeTab').then(async ({ _activeTab: t }) => {
-  await recoverActiveTab(t);
-}).catch(e => console.error('active tab restore failed:', e));
+queueTracking(async at => {
+  const { _activeTab: saved } = await chrome.storage.local.get('_activeTab');
+  const idle = await chrome.idle?.queryState?.(IDLE_DETECTION_SECONDS);
+  trackingPaused = idle === 'idle' || idle === 'locked';
+  // 同一浏览器会话内，唤醒 worker 的可能就是切页或失焦事件。先恢复起点再按队列结算。
+  const session = await chrome.storage.session?.get('bmTrackingSession');
+  if (session?.bmTrackingSession && saved?.startTime && saved.url && at >= saved.startTime &&
+      at - saved.startTime <= MAX_RECOVER_SECONDS * 1000) {
+    _activeTab = saved;
+    if (trackingPaused) await transitionTab(null, at);
+  } else {
+    await recoverActiveTab(saved);
+  }
+  await chrome.storage.session?.set({ bmTrackingSession: true });
+  if (!trackingPaused && chrome.windows.getLastFocused) await resumeForeground(at);
+});
 
 // ==================== 专注会话 ====================
 
@@ -1224,8 +1203,6 @@ async function cleanOldData() {
       await createBackup('before-clean').catch(e => console.warn('清理前备份失败:', e));
       await chrome.storage.local.set({ browsingData: filtered });
       log(`清理旧数据：${browsingData.length - filtered.length} 条已移除`);
-      // 重置去重缓存，避免已清理记录的 key 阻止重新记录
-      _recentRecordKeys = null;
     }
   });
 }
@@ -1666,6 +1643,9 @@ async function allowDomainTemporarily(domain, minutes = 30) {
 // 监听浏览记录变化，实时更新规则进度与自动同步
 let _rulesDebounceTimer = null;
 chrome.storage.onChanged.addListener((changes, namespace) => {
+  if (namespace === 'local' && Object.keys(changes).some(key => Object.hasOwn(DEFAULT_PREFERENCES, key))) {
+    _prefsCache = null;
+  }
   if (namespace === 'local' && changes.browsingData) {
     clearTimeout(_rulesDebounceTimer);
     _rulesDebounceTimer = setTimeout(() => {
