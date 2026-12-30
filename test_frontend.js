@@ -1483,6 +1483,42 @@ test('单次分类清洗保留原记录，七天范围只含今天及前六天',
   assertEqual(rows[0].category, undefined, '不修改原记录');
 });
 
+test('注意力曲线与小时图在跨午夜时分摊一致', () => {
+  const data = [
+    { visitTime: new Date(2026, 0, 1, 23, 59, 50).getTime(), duration: 80, category: 'coding' },
+    { visitTime: new Date(2026, 0, 2, 0, 59, 40).getTime(), duration: 45, category: 'social' }
+  ];
+  const hours = new dpContext.LocalAdvancedAnalyzer().analyzeAttention(data).hourlyFocus;
+  assertEqual(hours[23].focusDuration, 10, '午夜前十秒');
+  assertEqual(hours[0].focusDuration, 70, '午夜后七十秒');
+  assertEqual(hours[0].entertainmentDuration, 20, '零点娱乐');
+  assertEqual(hours[1].entertainmentDuration, 25, '一点娱乐');
+  assertEqual(hours.reduce((sum, h) => sum + h.totalDuration, 0), 125, '总秒数不变');
+});
+
+asyncTest('新浏览器会话不补记上次关闭前的活动页，同会话唤醒沿用起点', async () => {
+  const original = chrome.storage.local._data;
+  const at = Date.now();
+  const tab = { id: 8, windowId: 3, active: true, title: 'test', url: 'https://example.test/session' };
+  const stored = { tabId: tab.id, windowId: 3, title: tab.title, url: tab.url, startTime: at - 150000 };
+  try {
+    for (const same of [false, true]) {
+      const state = same ? { _activeTab: stored } : {};
+      const session = { get: async () => state, set: async v => Object.assign(state, v),
+        remove: async k => { delete state[k]; } };
+      chrome.storage.local._data = { _activeTab: stored, dataHealth: { lastIntegrityCheckAt: at }, browsingData: [] };
+      const fake = { ...chrome, storage: { ...chrome.storage, session },
+        tabs: { onActivated: autoStub(), onUpdated: autoStub(), onRemoved: autoStub(), get: async () => tab, query: async () => [tab] },
+        windows: { onFocusChanged: autoStub(), get: async () => ({ focused: true }), getLastFocused: async () => ({ id: 3, focused: true }) } };
+      const sandbox = vm.createContext({ ...bgSandbox, chrome: fake, Date: class extends Date { static now() { return at; } } });
+      vm.runInContext(bgCode, sandbox);
+      await vm.runInContext('trackingQueue', sandbox);
+      assertEqual(state._activeTab.startTime, same ? stored.startTime : at, '按会话恢复');
+      assertEqual(chrome.storage.local._data.browsingData.length, 0, '启动时不重复记账');
+    }
+  } finally { chrome.storage.local._data = original; }
+});
+
 // ==================== Results ====================
 (async () => {
 for (const t of _asyncTests) {

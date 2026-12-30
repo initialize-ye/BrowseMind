@@ -107,15 +107,13 @@ export function isTrackableTabUrl(url) {
   }
 }
 
-/**
- * 数据清洗：提取域名、去重、分组
- */
+// 按本地自然日选取含今天在内的时间窗口。
 export function analysisWindow(records, days, now = Date.now()) {
   const end = new Date(now);
   const start = new Date(now);
   start.setHours(0, 0, 0, 0);
   start.setDate(start.getDate() - Math.max(1, Math.trunc(days) || 7) + 1);
-  return records.filter(r => r.visitTime >= start.getTime() && r.visitTime <= end.getTime());
+  return records.filter(r => r && r.visitTime >= start.getTime() && r.visitTime <= end.getTime());
 }
 
 export class DataProcessor {
@@ -653,6 +651,19 @@ export class WebsiteClassifier {
 /**
  * 统计分析器
  */
+function forEachHour(visitTime, duration, add) {
+  if (typeof visitTime !== 'number' && typeof visitTime !== 'string') return;
+  const cursor = new Date(visitTime);
+  let remaining = Number(duration);
+  if (!Number.isFinite(cursor.getTime()) || !(remaining > 0 && remaining <= 86400)) return;
+  while (remaining > 0) {
+    const seconds = Math.min(remaining, 3600 - cursor.getMinutes() * 60 - cursor.getSeconds());
+    add(cursor.getHours(), seconds);
+    remaining -= seconds;
+    cursor.setTime(cursor.getTime() + seconds * 1000);
+  }
+}
+
 export class StatisticsAnalyzer {
   constructor(data) {
     this.data = data;
@@ -693,14 +704,7 @@ export class StatisticsAnalyzer {
       // 一次访问只计一次；跨小时的秒数分配给实际经过的时段。
       if (!Number.isFinite(hour)) continue;
       hourlyStats[hour].visits++;
-      let remaining = Math.min(86400, Number(duration) || 0);
-      const cursor = new Date(record.visitTime);
-      while (remaining > 0) {
-        const seconds = Math.min(remaining, 3600 - cursor.getMinutes() * 60 - cursor.getSeconds());
-        hourlyStats[cursor.getHours()].duration += seconds;
-        remaining -= seconds;
-        cursor.setTime(cursor.getTime() + seconds * 1000);
-      }
+      forEachHour(record.visitTime, duration, (h, seconds) => { hourlyStats[h].duration += seconds; });
     }
 
     // 计算占比
@@ -804,36 +808,17 @@ export class LocalAdvancedAnalyzer {
   // 注意力曲线分析：按小时统计专注/娱乐时长，计算每小时注意力分数
   // 分数公式：focusRatio * 100 - entRatio * 50（专注占比越高分越高，娱乐越多扣分越多）
   analyzeAttention(records) {
-    const MAX_SESSION_SECONDS = 24 * 60 * 60;
-    const hourlyStats = Array(24).fill(null).map(() => ({
+    const hourlyStats = Array.from({ length: 24 }, () => ({
       totalDuration: 0, focusDuration: 0, entertainmentDuration: 0, otherDuration: 0
     }));
-
     for (const record of records) {
-      if (record.duration > MAX_SESSION_SECONDS) continue; // 跳过异常时长
-      const vt = record.visitTime;
-      let hour;
-      if (typeof vt === 'number') {
-        hour = new Date(vt).getHours();
-      } else if (typeof vt === 'string') {
-        const d = new Date(vt);
-        if (isNaN(d)) continue;
-        hour = d.getHours();
-      } else {
-        continue;
-      }
-
-      const duration = record.duration || 0;
-      const category = record.category || 'other';
-      hourlyStats[hour].totalDuration += duration;
-
-      if (LocalAdvancedAnalyzer.FOCUS_CATEGORIES.has(category)) {
-        hourlyStats[hour].focusDuration += duration;
-      } else if (LocalAdvancedAnalyzer.DISTRACTION_CATEGORIES.has(category)) {
-        hourlyStats[hour].entertainmentDuration += duration;
-      } else {
-        hourlyStats[hour].otherDuration += duration;
-      }
+      const field = LocalAdvancedAnalyzer.FOCUS_CATEGORIES.has(record.category)
+        ? 'focusDuration' : LocalAdvancedAnalyzer.DISTRACTION_CATEGORIES.has(record.category)
+          ? 'entertainmentDuration' : 'otherDuration';
+      forEachHour(record.visitTime, record.duration, (hour, seconds) => {
+        hourlyStats[hour].totalDuration += seconds;
+        hourlyStats[hour][field] += seconds;
+      });
     }
 
     const hourlyFocus = hourlyStats.map((s, hour) => {

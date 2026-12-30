@@ -54,12 +54,13 @@ let _activeTab = {
 
 // 持久化活跃标签状态（service worker 重启后恢复）
 function _persistActiveTab() {
-  chrome.storage.local.set({ _activeTab: { ..._activeTab } });
+  const storage = chrome.storage.session ?? chrome.storage.local;
+  storage.set({ _activeTab: { ..._activeTab } }).catch(e => console.warn('计时状态保存失败', e));
 }
 
 function _clearActiveTab() {
   _activeTab = { tabId: null, url: null, title: null, startTime: null };
-  chrome.storage.local.remove('_activeTab').catch(() => {});
+  (chrome.storage.session ?? chrome.storage.local).remove('_activeTab').catch(() => {});
 }
 
 // 空闲检测：无键盘/鼠标 5 分钟后停止累计，防止挂机时把时间全部算成浏览。
@@ -84,7 +85,7 @@ chrome.runtime.onInstalled.addListener(async () => {
     log('BrowseMind 已安装');
     // 不再生成“客户端自报 token”。访问令牌由服务端在仪表盘
     //「设置 → 服务器接入认证」中用 AUTH_BOOTSTRAP_TOKEN 签发并存入 authToken。
-    await chrome.storage.local.remove('bootstrapToken');
+    await chrome.storage.local.remove(['bootstrapToken', '_activeTab']);
     const binding = await chrome.storage.local.get(['apiBaseUrl', 'syncConsentBase']);
     if (!binding.syncConsentBase || binding.syncConsentBase !== binding.apiBaseUrl) {
       await chrome.storage.local.remove(['authToken', 'autoSyncEnabled', 'syncConsentBase']);
@@ -1055,19 +1056,17 @@ async function recoverActiveTab(t) {
 }
 
 queueTracking(async at => {
-  const { _activeTab: saved } = await chrome.storage.local.get('_activeTab');
+  const { _activeTab: saved } = await (chrome.storage.session ?? chrome.storage.local).get('_activeTab');
   const idle = await chrome.idle?.queryState?.(IDLE_DETECTION_SECONDS);
   trackingPaused = idle === 'idle' || idle === 'locked';
   // 同一浏览器会话内，唤醒 worker 的可能就是切页或失焦事件。先恢复起点再按队列结算。
-  const session = await chrome.storage.session?.get('bmTrackingSession');
-  if (session?.bmTrackingSession && saved?.startTime && saved.url && at >= saved.startTime &&
+  if (chrome.storage.session && saved?.startTime && saved.url && at >= saved.startTime &&
       at - saved.startTime <= MAX_RECOVER_SECONDS * 1000) {
     _activeTab = saved;
     if (trackingPaused) await transitionTab(null, at);
   } else {
     await recoverActiveTab(saved);
   }
-  await chrome.storage.session?.set({ bmTrackingSession: true });
   if (!trackingPaused && chrome.windows.getLastFocused) await resumeForeground(at);
 });
 

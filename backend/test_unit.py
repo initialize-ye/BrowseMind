@@ -826,6 +826,19 @@ class TestTimeBlackholeDetector:
 
 
 class TestAttentionCurveAnalyzer:
+    def test_hour_boundary_and_midnight(self):
+        records = [
+            {"visit_time": "2026-01-01T23:59:50", "duration": 80, "category": "coding"},
+            {"visit_time": "2026-01-02T00:59:40", "duration": 45, "category": "social"},
+            {"visit_time": "2026-01-02T00:00:00", "duration": -10, "category": "other"},
+        ]
+        hours = AttentionCurveAnalyzer().analyze(records)["hourly_focus"]
+        assert sum(h["total_duration"] for h in hours) == 125
+        assert hours[23]["focus_duration"] == 10
+        assert hours[0]["focus_duration"] == 70
+        assert hours[0]["entertainment_duration"] == 20
+        assert hours[1]["entertainment_duration"] == 25
+
     """注意力曲线分析器测试"""
 
     def test_analyze_basic(self):

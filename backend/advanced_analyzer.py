@@ -157,22 +157,32 @@ class AttentionCurveAnalyzer:
                 except (ValueError, TypeError):
                     continue
             elif isinstance(visit_time, (int, float)):
-                dt = datetime.fromtimestamp(visit_time / 1000)
+                try:
+                    dt = datetime.fromtimestamp(visit_time / 1000)
+                except (ValueError, OverflowError, OSError):
+                    continue
             else:
                 continue
 
-            hour = dt.hour
             duration = record.get('duration', 0)
+            if not isinstance(duration, (int, float)) or not 0 < duration <= 86400:
+                continue
             category = record.get('category', 'other')
-
-            hourly_stats[hour]['total_duration'] += duration
-
             if category in self.FOCUS_CATEGORIES:
-                hourly_stats[hour]['focus_duration'] += duration
+                field = 'focus_duration'
             elif category in self.ENTERTAINMENT_CATEGORIES:
-                hourly_stats[hour]['entertainment_duration'] += duration
+                field = 'entertainment_duration'
             else:
-                hourly_stats[hour]['other_duration'] += duration
+                field = 'other_duration'
+
+            # 与扩展按相同的本地时段分摊，跨午夜也保留完整秒数。
+            while duration > 0:
+                seconds = min(duration, 3600 - dt.minute * 60 - dt.second)
+                hourly_stats[dt.hour]['total_duration'] += seconds
+                hourly_stats[dt.hour][field] += seconds
+                duration -= seconds
+                if duration > 0:
+                    dt += timedelta(seconds=seconds)
 
         # 计算每小时专注度分数（0-100）
         hourly_focus = []
