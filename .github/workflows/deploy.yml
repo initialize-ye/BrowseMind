@@ -9,6 +9,10 @@ on:
       - '.github/workflows/deploy.yml'
   workflow_dispatch:  # 允许手动触发
 
+concurrency:
+  group: browsemind-production
+  cancel-in-progress: false
+
 jobs:
   backend-tests:
     runs-on: ubuntu-latest
@@ -33,6 +37,7 @@ jobs:
       run: python -m pytest test_unit.py -q --timeout=30 -n 2
 
   deploy:
+    if: github.ref == 'refs/heads/main'
     needs: backend-tests
     runs-on: ubuntu-latest
 
@@ -78,15 +83,20 @@ jobs:
           # 保护数据库文件（git reset 后不会被清理，但做显式备份以防万一）
           echo "💾 备份数据库..."
           DB_PATH="/home/ubuntu/BrowseMind/backend/browsemind.db"
-          DB_BACKUP="/tmp/browsemind_backup_$(date +%Y%m%d_%H%M%S).db"
+          umask 077
+          BACKUPS="$HOME/.local/state/browsemind/backups"
+          mkdir -p "$BACKUPS"
+          DB_BACKUP="$(mktemp "$BACKUPS/browsemind-XXXXXXXXXX.db")"
           if [ -f "$DB_PATH" ]; then
             python3 -c "import sqlite3,sys; s=sqlite3.connect('file:' + '$DB_PATH' + '?mode=ro', uri=True); d=sqlite3.connect('$DB_BACKUP'); s.backup(d); r=d.execute('PRAGMA integrity_check').fetchone()[0]; c=d.execute('SELECT count(*) FROM sqlite_master').fetchone()[0]; d.close(); s.close(); print('备份校验:', r, 'schema_objects:', c); sys.exit(0 if r == 'ok' and c > 0 else 1)" || { echo "❌ 数据库在线备份失败"; exit 1; }
             echo "   数据库已备份到 $DB_BACKUP ($(du -h "$DB_PATH" | cut -f1))"
           fi
 
-          # 清理旧备份目录（保留最近 3 个）
-          echo "🧹 清理旧备份..."
-          ls -t /tmp/browsemind_backup_*.db 2>/dev/null | tail -n +4 | xargs rm -f 2>/dev/null || true
+          # 只轮换本流程专用目录内的已校验备份，避免公开临时目录。
+          if [ -s "$DB_BACKUP" ]; then
+            ls -t "$BACKUPS"/browsemind-*.db | tail -n +4 | xargs -r rm -f --
+          fi
+          umask 022
 
           # 从 CI 上传的 bundle 同步代码（服务器直连 GitHub 偶发 SSL 超时）
           echo "📥 同步发布包..."
@@ -96,24 +106,16 @@ jobs:
             exit 1
           fi
           git fetch "$RELEASE_BUNDLE" HEAD || { echo "❌ 发布包读取失败"; exit 1; }
-          git reset --hard FETCH_HEAD || { echo "❌ Git 同步失败"; exit 1; }
+          test "$(git rev-parse FETCH_HEAD)" = "${{ github.sha }}"
+          test "$(git branch --show-current)" = main
+          git diff --quiet && git diff --cached --quiet || exit 1
+          git merge --ff-only FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "${{ github.sha }}"
           git update-ref refs/remotes/origin/main FETCH_HEAD || true
           rm -f "$RELEASE_BUNDLE"
 
-          # 恢复数据库文件
-          if [ -n "$DB_BACKUP" ] && [ -f "$DB_BACKUP" ]; then
-            if [ -f "$DB_PATH" ]; then
-              # 如果数据库还在，比较大小决定是否恢复
-              LIVE_SIZE=$(stat -c%s "$DB_PATH" 2>/dev/null || echo 0)
-              BACKUP_SIZE=$(stat -c%s "$DB_BACKUP" 2>/dev/null || echo 0)
-              if [ "$LIVE_SIZE" -lt 1024 ] && [ "$BACKUP_SIZE" -gt "$LIVE_SIZE" ]; then
-                echo "⚠️  当前数据库过小 ($LIVE_SIZE B)，从备份恢复 ($BACKUP_SIZE B)..."
-                cp "$DB_BACKUP" "$DB_PATH" || true
-              fi
-            else
-              echo "⚠️  数据库文件不存在，从备份恢复..."
-              cp "$DB_BACKUP" "$DB_PATH" || true
-            fi
+          if [ -s "$DB_BACKUP" ]; then
+            test -s "$DB_PATH" || { echo "数据库异常，停止部署"; exit 1; }
           fi
 
           # 进入 backend 目录
@@ -134,8 +136,7 @@ jobs:
 
           # 更新依赖
           echo "📦 安装/更新依赖..."
-          python -m pip install --upgrade pip || { echo "❌ pip 更新失败"; exit 1; }
-          python -m pip install --upgrade -r requirements.txt || { echo "❌ 依赖安装失败"; exit 1; }
+          python -m pip install -r requirements.txt
 
           # 检查关键依赖版本
           echo "🔎 检查 Python 和关键依赖版本..."
@@ -153,43 +154,21 @@ jobs:
 
           # 检查 systemd 服务是否存在
           echo "🔄 重启服务..."
-          if systemctl list-unit-files | grep -q browsemind.service; then
-            echo "   使用 systemd 重启..."
-            sudo systemctl restart browsemind || { echo "❌ 服务重启失败"; sudo journalctl -u browsemind -n 20 --no-pager; exit 1; }
-            sleep 3
-            sudo systemctl status browsemind --no-pager || true
-          else
-            echo "   ⚠️  systemd 服务不存在，使用直接启动..."
-            # 杀死旧进程
-            pkill -f "python.*main.py" || true
-            sleep 1
-            # 后台启动服务
-            nohup python main.py > /home/ubuntu/browsemind.log 2>&1 &
-            sleep 3
-            if pgrep -f "python.*main.py" > /dev/null; then
-              echo "   ✅ 服务已启动，PID: $(pgrep -f 'python.*main.py')"
-            else
-              echo "   ❌ 服务启动失败"
-              tail -n 20 /home/ubuntu/browsemind.log 2>/dev/null || echo "无日志文件"
-              exit 1
-            fi
-          fi
-
-          echo ""
-          echo "=========================================="
-          echo "✅ 部署完成！"
-          echo "=========================================="
+          sudo systemctl restart browsemind
+          sudo systemctl is-active --quiet browsemind
 
     - name: Health Check
       run: |
-        sleep 5
-        response=$(curl -s -o /dev/null -w "%{http_code}" http://${{ secrets.SERVER_HOST }}:8000/)
-        if [ $response -eq 200 ]; then
-          echo "✅ 健康检查通过"
-        else
-          echo "❌ 健康检查失败，HTTP 状态码: $response"
-          exit 1
-        fi
+        curl --fail --silent --show-error --max-time 10 --retry 5 --retry-connrefused \
+          "http://${{ secrets.SERVER_HOST }}:8000/health" -o health.json
+        python - <<'PY'
+        import json
+        from pathlib import Path
+        result = json.loads(Path("health.json").read_text())
+        assert result["status"] == result["database"] == "ok"
+        assert result["version"] == json.loads(Path("manifest.json").read_text())["version"]
+        print("Healthy:", result["version"])
+        PY
 
     - name: Notify Success
       if: success()
@@ -207,40 +186,7 @@ jobs:
         key: ${{ secrets.SSH_PRIVATE_KEY }}
         port: ${{ secrets.SERVER_PORT || 22 }}
         script: |
-          echo "❌ 部署失败！查看最近日志："
-          echo ""
-          echo "=== Git 状态 ==="
+          # 公共仓库日志不得包含用户记录、环境变量或其他服务的进程参数。
           cd /home/ubuntu/BrowseMind
-          git status
-          echo ""
-          echo "=== 最近的 Git 日志 ==="
-          git log -1 --oneline
-          echo ""
-          echo "=== Python 版本 ==="
-          python3 --version
-          echo ""
-          echo "=== 后端虚拟环境依赖版本 ==="
-          cd /home/ubuntu/BrowseMind/backend
-          if [ -f "venv/bin/activate" ]; then
-            source venv/bin/activate
-            which python
-            python --version
-            python -c "import openai, httpx; print('openai', openai.__version__); print('httpx', httpx.__version__)" 2>/dev/null || echo "无法读取 openai/httpx 版本"
-          else
-            echo "虚拟环境不存在或不可激活"
-          fi
-          echo ""
-          echo "=== 虚拟环境状态 ==="
-          ls -la venv 2>/dev/null || echo "虚拟环境不存在"
-          echo ""
-          echo "=== systemd 服务状态 ==="
-          sudo systemctl status browsemind --no-pager -l 2>/dev/null || echo "服务不存在"
-          echo ""
-          echo "=== 最近 20 条服务日志 ==="
-          sudo journalctl -u browsemind -n 20 --no-pager 2>/dev/null || echo "无法获取日志"
-          echo ""
-          echo "=== 进程状态 ==="
-          ps aux | grep python | grep -v grep || echo "无 Python 进程"
-          echo ""
-          echo "=== 端口占用 ==="
-          sudo netstat -tlnp | grep 8000 || echo "8000 端口未被占用"
+          git rev-parse --short HEAD
+          systemctl is-active browsemind
