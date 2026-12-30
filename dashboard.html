@@ -260,17 +260,37 @@
     .timeline-panel { padding: var(--space-4) var(--space-5); }
     .timeline-controls { display: flex; gap: var(--space-2); margin-bottom: var(--space-3); flex-wrap: wrap; }
     .timeline-controls input, .timeline-controls select { font-size: var(--fs-xs); padding: 6px 10px; min-height: 32px; background: var(--surface); }
-    .timeline-controls select { padding-right: 28px; }
+    .timeline-controls select { padding-right: 28px; width: auto; min-width: 110px; }
+    .timeline-controls input[type="search"] { min-width: 0; }
+    .timeline-nav .timeline-count { margin: 0; }
+    .timeline-actions button:focus-visible, .timeline-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    .toolbar [aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); }
     .timeline-controls input[type="search"] { flex: 1 1 200px; }
     .timeline-controls input[type="date"] { width: auto; }
     .timeline-list { max-height: 480px; overflow-y: auto; display: grid; gap: 1px; }
-    .timeline-item { display: grid; grid-template-columns: 1fr auto; gap: var(--space-2); padding: var(--space-2) var(--space-3); border-radius: var(--radius-xs); transition: background var(--dur-fast) var(--ease-out); align-items: center; }
+    .timeline-nav, .timeline-actions { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; }
+    .timeline-nav { justify-content: space-between; margin-bottom: var(--space-3); }
+    .timeline-actions button { min-height: 34px; padding: 5px 10px; font-size: var(--fs-xs); }
+    .timeline-actions button:disabled { opacity: .45; cursor: default; }
+    #timelinePage { font-size: var(--fs-xs); color: var(--muted); font-variant-numeric: tabular-nums; }
+    #timelineChartWrap { max-height: 480px; overflow: auto; }
+    #timelinePlot { position: relative; }
+    .timeline-list { overscroll-behavior: contain; }
+    .timeline-item > div { min-width: 0; }
+    .timeline-item .timeline-link { padding: 0; border: 0; display: block; max-width: 100%; min-height: 24px; color: var(--text); background: none; text-align: left; box-shadow: none; }
+    .timeline-item .timeline-link:hover { color: var(--accent); text-decoration: underline; }
+    .timeline-item { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--space-2); padding: var(--space-2) var(--space-3); border-radius: var(--radius-xs); transition: background var(--dur-fast) var(--ease-out); align-items: center; }
     .timeline-item:hover { background: var(--surface-2); }
     .timeline-item-domain { font-weight: 600; font-size: var(--fs-sm); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .timeline-item-title { font-size: var(--fs-xs); color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 1px; }
     .timeline-item-meta { font-size: var(--fs-xs); color: var(--muted); white-space: nowrap; text-align: right; display: flex; align-items: center; gap: var(--space-2); font-variant-numeric: tabular-nums; }
     .timeline-cat-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
     .timeline-empty { padding: var(--space-6); text-align: center; color: var(--muted); font-size: var(--fs-sm); }
+    @media (max-width: 680px) {
+      .timeline-controls > * { min-width: 0; flex: 1 1 125px; }
+      .timeline-item { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+      .timeline-actions button { min-height: 40px; }
+    }
     .timeline-count { font-size: var(--fs-xs); color: var(--muted); margin-bottom: var(--space-2); }
 
     /* ---------- Report cards ---------- */
@@ -478,6 +498,7 @@
             <span class="toolbar-sep">至</span>
             <input type="date" id="dateRangeTo" aria-label="结束日期">
             <div class="segmented" role="group" aria-label="快捷时间范围">
+              <button class="segmented-item" data-range="1">今天</button>
               <button class="segmented-item" data-range="7">7 天</button>
               <button class="segmented-item" data-range="14">14 天</button>
               <button class="segmented-item" data-range="30">30 天</button>
@@ -530,10 +551,9 @@
           </section>
 
           <div class="panel timeline-panel" style="margin-top:var(--space-4)">
-            <div class="section-title" ><div><h2>浏览历史</h2><p>按时间排序的浏览记录</p></div><div class="chart-tabs" id="timelineViewTabs" role="tablist" aria-label="时间线视图"><button class="chart-tab active" role="tab" aria-selected="true" data-timeline-view="list">列表</button><button class="chart-tab" role="tab" aria-selected="false" data-timeline-view="chart">甘特图</button></div></div>
-            <div id="timelineChartWrap" style="display:none"><canvas id="timelineChart" height="200" role="img" aria-label="浏览时间线图表"></canvas></div>
+            <div class="section-title" ><div><h2>浏览历史</h2><p>与顶部日期同步，点击站点查看详情</p></div><div class="chart-tabs" id="timelineViewTabs" role="tablist" aria-label="时间线视图"><button class="chart-tab active" role="tab" aria-selected="true" data-timeline-view="list">列表</button><button class="chart-tab" role="tab" aria-selected="false" data-timeline-view="chart">甘特图</button></div></div>
             <div class="timeline-controls">
-              <input id="timelineSearch" type="search" placeholder="搜索域名或标题..." aria-label="搜索浏览记录" maxlength="200">
+              <input aria-keyshortcuts="/" id="timelineSearch" type="search" placeholder="搜索域名、标题或网址（/）" aria-label="搜索浏览记录" maxlength="200">
               <select id="timelineCategory" aria-label="筛选分类">
                 <option value="all">全部分类</option>
                 <option value="learning">学习</option>
@@ -546,7 +566,16 @@
               <input id="timelineDateFrom" type="date" aria-label="起始日期">
               <input id="timelineDateTo" type="date" aria-label="结束日期">
             </div>
-            <div class="timeline-count" id="timelineCount"></div>
+            <div class="timeline-nav">
+              <span class="timeline-count" id="timelineCount" role="status" aria-live="polite"></span>
+              <div class="timeline-actions">
+                <button class="ghost" type="button" id="timelineReset">清空搜索与分类</button>
+                <button class="secondary" type="button" id="timelinePrev" aria-controls="timelineList timelineChartWrap">上一页</button>
+                <span id="timelinePage" aria-label="页码"></span>
+                <button class="secondary" type="button" id="timelineNext" aria-controls="timelineList timelineChartWrap">下一页</button>
+              </div>
+            </div>
+            <div id="timelineChartWrap" style="display:none"><div id="timelinePlot"><canvas id="timelineChart" role="img" aria-label="当前页的浏览时间线"></canvas></div></div>
             <div class="timeline-list" id="timelineList" role="list" aria-label="浏览记录列表">
               <div class="timeline-empty">加载中...</div>
             </div>

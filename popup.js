@@ -429,7 +429,7 @@ async function loadData() {
     // 加载目标、高级分析和专注状态
     updateConnectionStatus();
     await loadGoals();
-    await loadAdvancedAnalysis();
+    await loadAdvancedAnalysis(classifiedData);
     await loadFocusStatus();
 
     // 习惯评分
@@ -1225,7 +1225,7 @@ let _analysisCache = { data: null, time: 0 };
 const ANALYSIS_CACHE_TTL = 60000; // 60 秒
 
 // 高级分析：优先从后端获取，失败时回退到本地 LocalAdvancedAnalyzer
-async function loadAdvancedAnalysis() {
+async function loadAdvancedAnalysis(localVisits) {
   try {
     const isConnected = await dataSync.checkConnection();
     if (isConnected) {
@@ -1259,17 +1259,14 @@ async function loadAdvancedAnalysis() {
       }
     }
 
-    // 后端不可用或无云端数据 — 使用本地离线分析
-    const { browsingData = [], classificationOverrides, classificationFeedback } = await chrome.storage.local.get(['browsingData', 'classificationOverrides', 'classificationFeedback']);
-    if (!browsingData.length) {
+    // 离线分析复用本次弹窗已分类的快照。
+    if (!localVisits.length) {
       displayAdvancedAnalysisEmptyState('暂无浏览数据，无法进行高级分析');
       return;
     }
     const preferences = await getPreferences();
-    const classifier = new WebsiteClassifier(classificationOverrides, classificationFeedback);
-    const cleanedData = classifier.classifyVisits(analysisWindow(browsingData, preferences.analysisDays));
     const localAnalyzer = new LocalAdvancedAnalyzer(preferences.blackholeThresholdMinutes);
-    const analysis = localAnalyzer.analyzeAll(cleanedData, preferences.blackholeThresholdMinutes);
+    const analysis = localAnalyzer.analyzeAll(localVisits, preferences.blackholeThresholdMinutes);
     displayBlackholes(analysis.blackholes);
     displayAttentionCurve(analysis.attentionCurve);
   } catch (error) {

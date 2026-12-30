@@ -1,7 +1,7 @@
 // BrowseMind 仪表盘 - 数据可视化与分析工作台
 /* global Chart */
 
-import { analysisWindow, WebsiteClassifier, StatisticsAnalyzer, LocalAdvancedAnalyzer, HabitScorer, sanitizeBrowsingRecords, mergeBrowsingRecords, withBrowsingDataLock } from './dataProcessor.js';
+import { WebsiteClassifier, StatisticsAnalyzer, LocalAdvancedAnalyzer, HabitScorer, sanitizeBrowsingRecords, mergeBrowsingRecords, withBrowsingDataLock } from './dataProcessor.js';
 import { DataSync, getPreferences, escapeHtml, validateBrowsingData, formatDuration, authFetch, safeBase, bindAccess, disconnected, DEFAULT_API_BASE_URL, DEFAULT_PREFERENCES, normalizeApiBaseUrl, formatDiagnosisText, renderDiagnosisHtml, describeSyncFailure } from './dataSync.js';
 import { prefersReducedMotion, chartAnimation, todayString, toLocalDate, extractDomain, calculateDailyTrend, getChartPalette, invalidateChartPalette, getChartPaletteWithAlpha, applyAccentColor, getCategoryColors, CATEGORY_MAP, GOAL_TYPE_NAMES, getGridColor, showConfirm, setupModalFocusTrap, teardownModalFocusTrap, renderAIReport, destroyAIReportChart, renderBlackholesToContainer, setClassifier } from './shared.js';
 
@@ -81,6 +81,10 @@ let isSidebarCollapsed = false;
 let attentionChart = null;
 let habitTrendChart = null;
 let currentClassifiedData = [];
+let selectedVisits = [];
+let selectedRange = null;
+let analyticsGeneration = 0;
+
 let domainFilterTimer = null;
 // 侧边栏标签页 ID 列表（与 HTML data-sidebar-tab 属性对应）
 const SIDEBAR_TABS = ['dashboard', 'insights', 'actions', 'rules', 'settings'];
@@ -257,7 +261,7 @@ async function switchSidebarTab(tab, options = {}) {
   if (!SIDEBAR_TABS.includes(tab)) {
     tab = 'dashboard';
   }
-  const { focusPanel = false } = options;
+  const { focusPanel = false, initial = false } = options;
   activeSidebarTab = tab;
   document.querySelectorAll('[data-sidebar-tab]').forEach(button => {
     const isActive = button.dataset.sidebarTab === tab;
@@ -279,6 +283,7 @@ async function switchSidebarTab(tab, options = {}) {
   } catch (e) {
     if (DEBUG) console.warn('保存标签状态失败:', e);
   }
+  if (initial && tab === 'dashboard') return;
   if (tab === 'dashboard') {
     // 重新渲染图表（从其他标签切回时）
     if ((!trendChart || !hourlyChart) && !_chartsRendering) {
@@ -300,6 +305,8 @@ async function switchSidebarTab(tab, options = {}) {
     // 离开仪表盘标签时销毁图表释放内存
     if (trendChart) { trendChart.destroy(); trendChart = null; }
     if (hourlyChart) { hourlyChart.destroy(); hourlyChart = null; }
+    if (_timelineChart) { _timelineChart.destroy(); _timelineChart = null; }
+    if (habitTrendChart) { habitTrendChart.destroy(); habitTrendChart = null; }
     destroyAIReportChart();
   }
   if (tab === 'settings') {
@@ -570,21 +577,29 @@ function showCategoryPicker(domain, currentCategory) {
 
 // calculateDailyTrend 已移至 shared.js
 function calculateTopDomains(data) {
-  const domainMap = {};
-  data.forEach(record => {
-    if (!record.domain) return;
-    if (!domainMap[record.domain]) domainMap[record.domain] = { domain: record.domain, visits: 0, duration: 0 };
-    domainMap[record.domain].visits++;
-    domainMap[record.domain].duration += record.duration || 0;
+  const groups = new Map();
+  for (const record of data) {
+    if (!record.domain) continue;
+    const row = groups.get(record.domain) || {
+      domain: record.domain, visits: 0, duration: 0, categories: new Map()
+    };
+    row.visits++;
+    row.duration += record.duration;
+    row.categories.set(record.category, (row.categories.get(record.category) || 0) + record.duration);
+    groups.set(record.domain, row);
+  }
+  return [...groups.values()].sort((a, b) => b.duration - a.duration).slice(0, 8).map(row => {
+    const category = [...row.categories].sort((a, b) => b[1] - a[1])[0][0];
+    return { domain: row.domain, duration: row.duration, visits: row.visits, category,
+      categoryName: WebsiteClassifier.CATEGORY_NAMES[category] || '其他' };
   });
-  return Object.values(domainMap).sort((a, b) => b.duration - a.duration).slice(0, 8);
 }
 function renderMetrics(data) {
   const today = todayString();
   let todayVisits = 0, todayDuration = 0;
   const domains = new Set();
-  for (const r of data) {
-    if (r.domain) domains.add(r.domain);
+  for (const r of data) domains.add(r.domain);
+  for (const r of currentClassifiedData) {
     if (r.date === today) {
       todayVisits++;
       todayDuration += r.duration || 0;
@@ -685,14 +700,14 @@ function showDomainDetail(domain) {
   const recordsDiv = document.getElementById('domainDetailRecords');
   if (!modal || !currentClassifiedData.length) return;
 
-  const records = currentClassifiedData.filter(r => r.domain === domain).sort((a, b) => (a.visitTime || 0) - (b.visitTime || 0));
+  const records = selectedVisits.filter(r => r.domain === domain).sort((a, b) => (a.visitTime || 0) - (b.visitTime || 0));
   if (!records.length) return;
 
   const totalDuration = records.reduce((s, r) => s + (r.duration || 0), 0);
   const totalVisits = records.length;
   const firstVisit = records[0].date || '';
   const lastVisit = records[records.length - 1].date || '';
-  const catName = WebsiteClassifier.CATEGORY_NAMES[records[0].category] || '其他';
+  const catName = calculateTopDomains(records)[0]?.categoryName || '其他';
 
   title.textContent = domain;
   stats.innerHTML = `<div style="flex:1;min-width:60px;text-align:center;"><div style="font-size:22px;font-weight:700;color:var(--accent);">${formatDuration(totalDuration)}</div><div style="font-size:11px;color:var(--muted);">总时长</div></div><div style="flex:1;min-width:60px;text-align:center;"><div style="font-size:22px;font-weight:700;">${totalVisits}</div><div style="font-size:11px;color:var(--muted);">访问次数</div></div><div style="flex:1;min-width:60px;text-align:center;"><div style="font-size:14px;font-weight:600;">${escapeHtml(catName)}</div><div style="font-size:11px;color:var(--muted);">分类</div></div><div style="flex:1;min-width:60px;text-align:center;"><div style="font-size:13px;">${firstVisit} ~ ${lastVisit}</div><div style="font-size:11px;color:var(--muted);">时间范围</div></div>`;
@@ -707,8 +722,15 @@ function showDomainDetail(domain) {
   recordsDiv.innerHTML = records.slice(-20).reverse().map(r => `<div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--line);font-size:12px;"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0;">${escapeHtml(r.title || r.url || '')}</span><span style="color:var(--muted);white-space:nowrap;margin-left:8px;">${formatDuration(r.duration || 0)}</span></div>`).join('');
 
   modal.style.display = 'flex';
-  const closeDomainModal = () => { modal.style.display = 'none'; teardownModalFocusTrap(modal); };
-  setupModalFocusTrap(modal, closeDomainModal);
+  setupModalFocusTrap(modal, closeDomainDetail);
+}
+
+function closeDomainDetail() {
+  const modal = document.getElementById('domainDetailModal');
+  modal.style.display = 'none';
+  teardownModalFocusTrap(modal);
+  if (_domainTrendChart) { _domainTrendChart.destroy(); _domainTrendChart = null; }
+  document.getElementById('domainDetailRecords').replaceChildren();
 }
 
 function renderDomainTrendChart(history) {
@@ -785,22 +807,14 @@ function _renderDomainPage() {
 function renderFilteredDomains() {
   const categoryFilter = document.getElementById('categoryFilterInput').value;
   const domainFilter = document.getElementById('domainFilterInput').value.trim().toLowerCase();
-  const classifier = new WebsiteClassifier();
-  const categories = classifier.getAllCategories();
-  const filtered = currentClassifiedData.filter(record => {
+  const filtered = selectedVisits.filter(record => {
     const matchesCategory = categoryFilter === 'all' || record.category === categoryFilter;
-    const matchesDomain = !domainFilter || (record.domain || '').includes(domainFilter);
-    return matchesCategory && matchesDomain;
+    return matchesCategory && (!domainFilter || (record.domain || '').includes(domainFilter));
   });
-  const domains = calculateTopDomains(filtered).map(domain => {
-    const firstRecord = filtered.find(record => record.domain === domain.domain);
-    const cat = firstRecord?.category || 'other';
-    return { ...domain, category: cat, categoryName: categories[cat]?.name || '其他' };
-  });
-  renderDomainList(domains);
+  renderDomainList(calculateTopDomains(filtered));
 }
 function renderTrendChart(dailyTrend) {
-  const labels = dailyTrend.map(item => { const date = new Date(item.date); return `${date.getMonth() + 1}/${date.getDate()}`; });
+  const labels = dailyTrend.map(item => { const date = new Date(item.date + "T00:00:00"); return `${date.getMonth() + 1}/${date.getDate()}`; });
   const durationData = dailyTrend.map(item => Math.round((item.duration || 0) / 60));
   const visitsData = dailyTrend.map(item => item.visits);
   if (trendChart) {
@@ -853,6 +867,7 @@ let _dashboardActiveChart = 'trend';
 let _dashboardChartSwitcherBound = false;
 
 function switchDashboardChart(chartType) {
+  if (chartType !== _dashboardActiveChart) destroyDashboardChart();
   _dashboardActiveChart = chartType;
   const tabs = document.querySelectorAll('#dashboardChartTabs .chart-tab');
   tabs.forEach(t => { const isActive = t.dataset.chart === chartType; t.classList.toggle('active', isActive); t.setAttribute('aria-selected', isActive ? 'true' : 'false'); });
@@ -871,7 +886,7 @@ function _renderActiveDashboardChart() {
     case 'scatter': renderScatterChart(); break;
     case 'stackedArea': renderStackedAreaChart(); break;
     case 'treemap': renderTreemap(); break;
-    default: if (currentClassifiedData.length) { const analyzer = new StatisticsAnalyzer(currentClassifiedData); renderTrendChart(calculateDailyTrend(currentClassifiedData)); } break;
+    default: renderTrendChart(calculateDailyTrend(selectedVisits, Infinity)); break;
   }
 }
 
@@ -882,47 +897,57 @@ function bindDashboardChartSwitcher() {
     const tab = e.target.closest('.chart-tab');
     if (tab) switchDashboardChart(tab.dataset.chart);
   });
-  // Date range picker
-  const fromInput = document.getElementById('dateRangeFrom');
-  const toInput = document.getElementById('dateRangeTo');
-  const quickBtns = document.querySelectorAll('[data-range]');
-  const applyRange = () => applyDateRange(fromInput.value, toInput.value);
-  fromInput?.addEventListener('change', applyRange);
-  toInput?.addEventListener('change', applyRange);
-  quickBtns.forEach(btn => btn.addEventListener('click', () => {
-    const days = btn.dataset.range;
-    const to = new Date();
-    if (days === 'all') { fromInput.value = ''; toInput.value = ''; }
-    else {
-      const from = new Date(to); from.setDate(to.getDate() - parseInt(days) + 1);
-      fromInput.value = toLocalDate(from);
-      toInput.value = toLocalDate(to);
-    }
-    quickBtns.forEach(b => b.classList.remove('active'));
-    btn.classList.add('active');
-    applyRange();
-  }));
-  // Set defaults
-  const today = new Date();
-  const weekAgo = new Date(today); weekAgo.setDate(today.getDate() - 6);
-  toInput.value = toLocalDate(today);
-  fromInput.value = toLocalDate(weekAgo);
+  for (const prefix of ['dateRange', 'timelineDate']) {
+    const from = document.getElementById(prefix + 'From');
+    const to = document.getElementById(prefix + 'To');
+    const apply = () => {
+      if (from.value && to.value && from.value > to.value) {
+        setNote('起始日期不能晚于结束日期，已保留上次范围。', 'warning');
+        from.value = selectedRange.from;
+        to.value = selectedRange.to;
+        return;
+      }
+      applyDateRange({ from: from.value, to: to.value, shortcut: '' });
+    };
+    from.addEventListener('change', apply);
+    to.addEventListener('change', apply);
+  }
+  document.querySelectorAll('[data-range]').forEach(btn =>
+    btn.addEventListener('click', () => applyDateRange(recentRange(btn.dataset.range))));
 }
 
-function applyDateRange(from, to) {
-  const filtered = currentClassifiedData.filter(r => {
-    if (from && r.date < from) return false;
-    if (to && r.date > to) return false;
-    return true;
+function recentRange(days) {
+  if (days === 'all') return { from: '', to: '', shortcut: 'all' };
+  const start = new Date();
+  start.setDate(start.getDate() - Number(days) + 1);
+  return { from: toLocalDate(start), to: todayString(), shortcut: String(days) };
+}
+
+function applyDateRange(range, classifier = new WebsiteClassifier()) {
+  selectedRange = range;
+  const { from, to, shortcut } = range;
+  for (const prefix of ['dateRange', 'timelineDate']) {
+    document.getElementById(prefix + 'From').value = from;
+    document.getElementById(prefix + 'To').value = to;
+  }
+  document.querySelectorAll('[data-range]').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.range === shortcut);
+    btn.setAttribute('aria-pressed', String(btn.dataset.range === shortcut));
   });
-  const analyzer = new StatisticsAnalyzer(filtered);
-  renderMetrics(filtered);
-  renderCategoryList(analyzer.analyzeByCategory(), new WebsiteClassifier());
+  const scope = shortcut === 'all' ? '全部' : shortcut === '1' ? '今天' : shortcut ? shortcut + ' 天' : '所选时段';
+  document.getElementById('weekVisitsLabel').textContent = scope + '访问';
+  document.getElementById('analysisWindowDesc').textContent = scope + ' · 访问、分类、时段与站点，今日指标和周对比单独统计。';
+  selectedVisits = !from && !to ? currentClassifiedData :
+    currentClassifiedData.filter(r => (!from || r.date >= from) && (!to || r.date <= to));
+  const analyzer = new StatisticsAnalyzer(selectedVisits);
+  renderMetrics(selectedVisits);
+  const stats = analyzer.analyzeByCategory();
+  renderCategoryList(stats, classifier);
   renderFilteredDomains();
-  const dailyTrend = calculateDailyTrend(filtered);
-  renderTrendChart(dailyTrend);
   renderHourlyChart(analyzer.getHourlyDistribution());
   _renderActiveDashboardChart();
+  renderTimeline();
+  return stats;
 }
 
 function destroyDashboardChart() { if (trendChart) { trendChart.destroy(); trendChart = null; } }
@@ -964,7 +989,7 @@ function renderSunburstChart() {
   const categories = WebsiteClassifier.CATEGORIES;
   const catTotals = {};
   const domainByCat = {};
-  currentClassifiedData.forEach(r => {
+  selectedVisits.forEach(r => {
     const c = r.category || 'other';
     catTotals[c] = (catTotals[c] || 0) + (r.duration || 0);
     if (!domainByCat[c]) domainByCat[c] = {};
@@ -1002,7 +1027,7 @@ function renderScatterChart() {
   const catColorMap = getCategoryColors();
   const datasets = [];
   const grouped = {};
-  currentClassifiedData.forEach(r => {
+  selectedVisits.forEach(r => {
     const c = r.category || 'other';
     if (!grouped[c]) grouped[c] = [];
     const hour = new Date(r.visitTime).getHours() + new Date(r.visitTime).getMinutes() / 60;
@@ -1088,8 +1113,8 @@ function renderTreemap() {
   const W = rect.width, H = rect.height;
 
   // Aggregate by domain
-  const domainMap = {};
-  currentClassifiedData.forEach(r => {
+  const domainMap = Object.create(null);
+  selectedVisits.forEach(r => {
     const d = r.domain || 'unknown';
     if (!domainMap[d]) domainMap[d] = { domain: d, category: r.category || 'other', duration: 0 };
     domainMap[d].duration += (r.duration || 0);
@@ -1347,153 +1372,87 @@ function renderHeatmap(browsingData) {
 }
 
 // ==================== 浏览历史时间线 ====================
-let _timelineData = [];
 let _timelineTimer = null;
 let _timelineView = 'list';
 let _timelineChart = null;
 let _timelineFiltered = [];
-let _timelineRendered = 0;
+let _timelinePage = 0;
+let _timelineTotal = 0;
 const _TIMELINE_PAGE_SIZE = 50;
-let _timelineObserver = null;
+const clockFormat = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
 
-function renderTimeline(browsingData) {
-  _timelineData = browsingData.slice().sort((a, b) => (b.visitTime || 0) - (a.visitTime || 0));
-  _applyTimelineFilter();
+function renderTimeline() {
+  clearTimeout(_timelineTimer);
+  const search = document.getElementById('timelineSearch').value.toLowerCase().trim().slice(0, 200);
+  const category = document.getElementById('timelineCategory').value;
+  _timelineFiltered = !search && category === 'all' ? selectedVisits : selectedVisits.filter(r =>
+    (category === 'all' || r.category === category) &&
+    (!search || r.domain.includes(search) || String(r.title || '').toLowerCase().includes(search) ||
+      r.url.toLowerCase().includes(search)));
+  _timelineTotal = _timelineFiltered.reduce((total, r) => total + r.duration, 0);
+  renderTimelinePage(0);
 }
 
-function _applyTimelineFilter() {
+function renderTimelinePage(page) {
   const list = document.getElementById('timelineList');
-  const countEl = document.getElementById('timelineCount');
-  if (!list) return;
-
-  const search = (document.getElementById('timelineSearch')?.value || '').toLowerCase().trim().slice(0, 200);
-  const category = document.getElementById('timelineCategory')?.value || 'all';
-  const dateFrom = document.getElementById('timelineDateFrom')?.value || '';
-  const dateTo = document.getElementById('timelineDateTo')?.value || '';
-
-  let filtered = _timelineData;
-
-  if (search) {
-    filtered = filtered.filter(r =>
-      (r.domain || '').toLowerCase().includes(search) ||
-      (r.title || '').toLowerCase().includes(search)
-    );
-  }
-  if (category !== 'all') {
-    filtered = filtered.filter(r => (r.category || 'other') === category);
-  }
-  if (dateFrom) {
-    filtered = filtered.filter(r => (r.date || '') >= dateFrom);
-  }
-  if (dateTo) {
-    filtered = filtered.filter(r => (r.date || '') <= dateTo);
-  }
-
-  _timelineFiltered = filtered;
-  _timelineRendered = 0;
-  const catColors = getCategoryColors();
-
-  countEl.textContent = filtered.length > 0 ? `已加载 0 / ${filtered.length} 条记录` : '';
-
-  if (!filtered.length) {
-    list.innerHTML = `<div class="timeline-empty">${_timelineData.length > 0 ? '没有匹配的记录' : '暂无浏览数据'}</div>`;
-    document.getElementById('timelineChartWrap').style.display = 'none';
-    _disconnectTimelineObserver();
+  const chart = document.getElementById('timelineChartWrap');
+  const count = _timelineFiltered.length;
+  const pages = Math.ceil(count / _TIMELINE_PAGE_SIZE);
+  _timelinePage = Math.max(0, Math.min(page, pages - 1));
+  const start = _timelinePage * _TIMELINE_PAGE_SIZE;
+  const batch = _timelineFiltered.slice(start, start + _TIMELINE_PAGE_SIZE);
+  const chartMode = count > 0 && _timelineView === 'chart';
+  document.getElementById('timelinePage').textContent = pages ? `${_timelinePage + 1} / ${pages}` : '0 / 0';
+  document.getElementById('timelinePrev').disabled = _timelinePage <= 0;
+  document.getElementById('timelineNext').disabled = _timelinePage + 1 >= pages;
+  document.getElementById('timelineCount').textContent = count
+    ? `第 ${start + 1}–${start + batch.length} 条，共 ${count} 条 · 合计 ${formatDuration(_timelineTotal)}`
+    : '0 条记录';
+  list.replaceChildren();
+  list.style.display = chartMode ? 'none' : '';
+  chart.style.display = chartMode ? '' : 'none';
+  chart.scrollTop = list.scrollTop = 0;
+  if (_timelineChart) { _timelineChart.destroy(); _timelineChart = null; }
+  if (!count) {
+    list.innerHTML = '<div class="timeline-empty"></div>';
+    list.firstChild.textContent = currentClassifiedData.length ? '没有匹配记录，请调整日期或清空筛选。' : '暂无浏览记录';
     return;
   }
-
-  // 清空列表并渲染第一批
-  list.innerHTML = '';
-  _appendTimelineItems(list, catColors);
-
-  // 切换列表/甘特图视图
-  const listWrap = document.getElementById('timelineList');
-  const chartWrap = document.getElementById('timelineChartWrap');
-  if (_timelineView === 'chart') {
-    listWrap.style.display = 'none';
-    chartWrap.style.display = '';
-    renderTimelineChart(filtered, catColors);
-  } else {
-    listWrap.style.display = '';
-    chartWrap.style.display = 'none';
-  }
-}
-
-function _appendTimelineItems(list, catColors) {
-  const timeFmt = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
-  const start = _timelineRendered;
-  const end = Math.min(start + _TIMELINE_PAGE_SIZE, _timelineFiltered.length);
-  const batch = _timelineFiltered.slice(start, end);
+  const colors = getCategoryColors();
+  if (chartMode) return renderTimelineChart(batch, colors);
 
   const frag = document.createDocumentFragment();
   for (const r of batch) {
-    const cat = r.category || 'other';
-    const color = catColors[cat] || catColors.other;
-    const time = r.visitTime ? timeFmt.format(new Date(r.visitTime)) : '';
-    const dur = r.duration ? formatDuration(r.duration) : '';
-    const div = document.createElement('div');
-    div.className = 'timeline-item';
-    div.setAttribute('role', 'listitem');
-    div.setAttribute('tabindex', '0');
-    div.setAttribute('aria-label', `${r.domain || ''} ${r.date || ''} ${time}${dur ? ' ' + dur : ''}`);
-    div.innerHTML = `<div><div class="timeline-item-domain">${escapeHtml(r.domain || '')}</div><div class="timeline-item-title">${escapeHtml(r.title || '')}</div></div><div class="timeline-item-meta"><span class="timeline-cat-dot" style="background:${color}"></span>${r.date || ''} ${time}${dur ? ' · ' + dur : ''}</div>`;
-    frag.appendChild(div);
+    const category = WebsiteClassifier.CATEGORY_NAMES[r.category] || '其他';
+    const item = document.createElement('div');
+    item.className = 'timeline-item';
+    item.setAttribute('role', 'listitem');
+    item.innerHTML = '<div><button type="button" class="timeline-item-domain timeline-link"></button><div class="timeline-item-title"></div></div><div class="timeline-item-meta"><span class="timeline-cat-dot"></span></div>';
+    const link = item.querySelector('button');
+    link.textContent = r.domain;
+    link.dataset.domain = r.domain;
+    link.title = '查看站点详情';
+    const title = item.querySelector('.timeline-item-title');
+    title.textContent = title.title = r.title || '';
+    const dot = item.querySelector('.timeline-cat-dot');
+    dot.style.background = colors[r.category] || colors.other;
+    dot.parentElement.append(`${category} · ${r.date} ${clockFormat.format(r.visitTime)} · ${r.duration ? formatDuration(r.duration) : '未计时'}`);
+    frag.appendChild(item);
   }
   list.appendChild(frag);
-  _timelineRendered = end;
-
-  const countEl = document.getElementById('timelineCount');
-  countEl.textContent = `已加载 ${_timelineRendered} / ${_timelineFiltered.length} 条记录`;
-
-  // 还有更多数据时设置 sentinel
-  if (_timelineRendered < _timelineFiltered.length) {
-    _setupTimelineObserver(list, catColors);
-  } else {
-    _disconnectTimelineObserver();
-  }
-}
-
-function _setupTimelineObserver(list, catColors) {
-  _disconnectTimelineObserver();
-  let sentinel = document.getElementById('timelineSentinel');
-  if (!sentinel) {
-    sentinel = document.createElement('div');
-    sentinel.id = 'timelineSentinel';
-    sentinel.style.height = '1px';
-    list.appendChild(sentinel);
-  }
-  _timelineObserver = new IntersectionObserver((entries) => {
-    if (entries[0].isIntersecting) {
-      _appendTimelineItems(list, catColors);
-    }
-  }, { root: null, threshold: 0 });
-  _timelineObserver.observe(sentinel);
-}
-
-function _disconnectTimelineObserver() {
-  if (_timelineObserver) {
-    _timelineObserver.disconnect();
-    _timelineObserver = null;
-  }
-  const sentinel = document.getElementById('timelineSentinel');
-  if (sentinel) sentinel.remove();
 }
 
 function _debounceTimeline() {
   clearTimeout(_timelineTimer);
-  _timelineTimer = setTimeout(_applyTimelineFilter, 250);
+  _timelineTimer = setTimeout(renderTimeline, 140);
 }
 
-// 时间线浮动条形图 — 每条记录按访问时间排列，条长度表示时长，颜色表示分类
 function renderTimelineChart(records, catColors) {
   const canvas = document.getElementById('timelineChart');
   if (!canvas || !records.length) return;
   if (_timelineChart) { _timelineChart.destroy(); _timelineChart = null; }
 
-  // 按时间排序，取前 80 条避免图表过密
-  const sorted = records.slice().sort((a, b) => (a.visitTime || 0) - (b.visitTime || 0)).slice(0, 80);
-
-  const datasets = [];
+  const sorted = records.slice().reverse();
   const labels = sorted.map((r, i) => {
     const d = r.domain || '';
     return d.length > 18 ? d.slice(0, 16) + '…' : d;
@@ -1502,15 +1461,15 @@ function renderTimelineChart(records, catColors) {
   // 每条记录是一个 floating bar: [startMinuteOfDay, endMinuteOfDay]
   const data = sorted.map(r => {
     const d = new Date(r.visitTime || 0);
-    const startMin = d.getHours() * 60 + d.getMinutes();
-    const durMin = Math.max(1, Math.round((r.duration || 0) / 60));
+    const startMin = d.getHours() * 60 + d.getMinutes() + d.getSeconds() / 60;
+    const durMin = r.duration / 60;
     return [startMin, startMin + durMin];
   });
 
   const bgColors = sorted.map(r => catColors[r.category || 'other'] || catColors.other);
 
   const ctx = canvas.getContext('2d');
-  canvas.height = Math.max(160, sorted.length * 18 + 40);
+  document.getElementById('timelinePlot').style.height = Math.max(180, sorted.length * 24 + 48) + 'px';
 
   _timelineChart = new Chart(ctx, {
     type: 'bar',
@@ -1537,10 +1496,9 @@ function renderTimelineChart(records, catColors) {
           callbacks: {
             label(ctx) {
               const r = sorted[ctx.dataIndex];
-              const [s, e] = ctx.raw;
-              const sh = Math.floor(s / 60), sm = s % 60;
-              const eh = Math.floor(e / 60), em = e % 60;
-              return `${String(sh).padStart(2, '0')}:${String(sm).padStart(2, '0')} - ${String(eh).padStart(2, '0')}:${String(em).padStart(2, '0')} (${formatDuration(r.duration || 0)})`;
+              const start = clockFormat.format(r.visitTime);
+              const end = clockFormat.format(r.visitTime + r.duration * 1000);
+              return `${r.date} · ${start}–${end} · ${r.duration ? formatDuration(r.duration) : '未计时'}`;
             }
           }
         }
@@ -1691,7 +1649,7 @@ async function loadAdvancedInsights() {
       return;
     }
     const classifier = new WebsiteClassifier(classificationOverrides, classificationFeedback);
-    const cleanedData = classifier.classifyVisits(analysisWindow(browsingData, preferences.analysisDays));
+    const cleanedData = classifier.classifyVisits(browsingData);
     const localAnalyzer = new LocalAdvancedAnalyzer(preferences.blackholeThresholdMinutes);
     const analysis = localAnalyzer.analyzeAll(cleanedData, preferences.blackholeThresholdMinutes);
     renderBlackholes(analysis.blackholes);
@@ -2144,50 +2102,18 @@ async function joinLeaderboard() {
 }
 
 async function loadAnalytics() {
-  let storage;
-  try {
-    storage = await chrome.storage.local.get(['browsingData', 'classificationOverrides', 'classificationFeedback', 'analysisDays']);
-  } catch (e) {
-    console.error('存储读取失败:', e);
-    renderMetrics([]);
-    renderCategoryList([], new WebsiteClassifier());
-    currentClassifiedData = [];
-    renderDomainList([]);
-    renderTrendChart([]);
-    renderHourlyChart([]);
-    return { count: 0, topCategoryText: '存储读取失败，请重试。' };
-  }
-  const browsingData = validateBrowsingData(storage.browsingData);
-  if (!browsingData.length) {
-    renderMetrics([]);
-    renderCategoryList([], new WebsiteClassifier());
-    currentClassifiedData = [];
-    renderDomainList([]);
-    renderTrendChart([]);
-    renderHourlyChart([]);
-    return { count: 0, topCategoryText: '暂无本地浏览数据。' };
-  }
-  const classificationOverrides = storage.classificationOverrides || {};
-  const classificationFeedback = storage.classificationFeedback || {};
-  const classifier = new WebsiteClassifier(classificationOverrides, classificationFeedback);
-  const classifiedData = classifier.classifyVisits(browsingData);
-  const analysisDays = Number(storage.analysisDays || DEFAULT_PREFERENCES.analysisDays);
-  const windowedData = analysisWindow(classifiedData, analysisDays);
-  const analyzer = new StatisticsAnalyzer(windowedData);
-  const categoryStats = analyzer.analyzeByCategory();
-  const hourlyDist = analyzer.getHourlyDistribution();
-  const dailyTrend = calculateDailyTrend(windowedData, analysisDays);
-  currentClassifiedData = classifiedData;
-  renderMetrics(windowedData);
-  renderCategoryList(categoryStats, classifier);
-  renderFilteredDomains();
-  renderTrendChart(dailyTrend);
-  renderHourlyChart(hourlyDist);
-  renderHabitCard(classifiedData);
-  renderHeatmap(classifiedData);
-  renderTimeline(classifiedData);
-  const topCategoryText = categoryStats[0] ? `${classifier.getCategoryInfo(categoryStats[0].category).name}占比最高，约 ${Number(categoryStats[0].percentage).toFixed(1)}%。` : '分类数据正在积累。';
-  return { count: classifiedData.length, topCategoryText };
+  const generation = ++analyticsGeneration;
+  const storage = await chrome.storage.local.get(['browsingData', 'classificationOverrides', 'classificationFeedback', 'analysisDays']);
+  if (generation !== analyticsGeneration) return { count: currentClassifiedData.length };
+  const classifier = new WebsiteClassifier(storage.classificationOverrides || {}, storage.classificationFeedback || {});
+  const visits = classifier.classifyVisits(Array.isArray(storage.browsingData) ? storage.browsingData : []);
+  currentClassifiedData = visits.sort((a, b) => b.visitTime - a.visitTime);
+  const days = Number(storage.analysisDays || DEFAULT_PREFERENCES.analysisDays);
+  const range = selectedRange?.shortcut ? recentRange(selectedRange.shortcut) : selectedRange || recentRange(days);
+  const stats = applyDateRange(range, classifier);
+  renderHabitCard(visits);
+  renderHeatmap(visits);
+  return { count: visits.length, topCategoryText: stats[0] ? classifier.getCategoryInfo(stats[0].category).name : '暂无记录' };
 }
 
 // 数据健康与备份面板（动态创建，最小接入；不改动既有 UI 结构）
@@ -2309,9 +2235,7 @@ async function renderStorageUsage() {
   const textEl = document.getElementById('storageUsageText');
   if (!fillEl || !textEl) return;
   try {
-    const data = await chrome.storage.local.get(null);
-    const json = JSON.stringify(data);
-    const bytes = new Blob([json]).size;
+    const bytes = await chrome.storage.local.getBytesInUse(null);
     const quota = 10 * 1024 * 1024; // 10MB
     const pct = Math.min(100, (bytes / quota) * 100);
     const mb = (bytes / 1024 / 1024).toFixed(2);
@@ -2320,7 +2244,7 @@ async function renderStorageUsage() {
     else if (pct > 50) { fillEl.style.background = 'var(--yellow)'; }
     else { fillEl.style.background = 'var(--green)'; }
     // 记录数量
-    const recordCount = Array.isArray(data.browsingData) ? data.browsingData.length : 0;
+    const recordCount = currentClassifiedData.length;
     textEl.textContent = `${mb} MB / 10 MB（${pct.toFixed(1)}%）· ${recordCount} 条浏览记录`;
   } catch {
     textEl.textContent = '无法计算存储用量';
@@ -2333,7 +2257,7 @@ async function refreshDashboard() {
   const button = document.getElementById('refreshBtnActions');
   setButtonBusy(button, true, '刷新中...');
   try {
-  const preferences = await loadPreferences();
+  await loadPreferences();
   await initDataSync();
   const { userId, lastSyncTime } = await chrome.storage.local.get(['userId', 'lastSyncTime']);
   let analytics;
@@ -2342,33 +2266,19 @@ async function refreshDashboard() {
   } catch (e) {
     if (DEBUG) console.warn('loadAnalytics 失败:', e);
     analytics = { count: 0, topCategoryText: '数据加载失败。' };
-    // Still render heatmap/timeline with raw storage data
-    try {
-      const { browsingData = [] } = await chrome.storage.local.get('browsingData');
-      if (browsingData.length) {
-        renderHeatmap(browsingData);
-        renderTimeline(browsingData);
-      }
-    } catch (_) {}
+    setNote('无法读取统计数据，请重试。已保留上次结果。', 'warning');
   }
   const diag = await cachedDiagnose();
   const connected = !!(diag && diag.ok);
   const syncText = lastSyncTime ? `上次同步：${new Date(lastSyncTime).toLocaleString('zh-CN')}` : '尚未同步。';
-  const days = preferences.analysisDays;
-  const hour = new Date().getHours();
-  const greeting = hour < 6 ? '夜深了' : hour < 12 ? '早上好' : hour < 14 ? '中午好' : hour < 18 ? '下午好' : '晚上好';
   const localOnly = diag.code === 'LOCAL_ONLY';
   const connDot = `<span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${connected ? 'var(--green)' : localOnly ? 'var(--muted)' : 'var(--red)'};vertical-align:middle;margin-right:4px;"></span>`;
   const connText = connected ? '云服务器连接正常' : localOnly ? '仅本地模式' : `${escapeHtml(diag.title)}（点击查看怎么修）`;
   const statusNote = document.getElementById('statusNote');
-  statusNote.innerHTML = `${connDot}${connText} · 已载入 ${analytics.count} 条本地记录 · ${syncText} · 分析窗口 ${days} 天`;
+  statusNote.innerHTML = `${connDot}${connText} · 已载入 ${analytics.count} 条本地记录 · ${syncText}`;
   statusNote.title = connected ? '已连接后端' : formatDiagnosisText(diag);
   statusNote.style.cursor = connected ? '' : 'pointer';
   statusNote.onclick = connected ? null : () => showConnectionDiagnosis(diag);
-  document.getElementById('analysisWindowDesc').textContent = `${greeting} — 查看最近 ${days} 天的访问、分类、时段和高频站点。`;
-  document.getElementById('weekVisitsLabel').textContent = `${days} 天访问`;
-  document.getElementById('trendChartTitle').textContent = `${days} 天趋势`;
-
   // 并行加载独立模块
   const tasks = [loadRules(), renderStorageUsage(), renderDataHealthPanel()];
   if (activeSidebarTab === 'insights') {
@@ -2620,11 +2530,13 @@ function autoSaveSettings() {
   _autoSaveTimer = setTimeout(async () => {
     try {
       const preferences = readPreferencesFromForm();
-      const { apiBaseUrl, syncConsentBase } = await chrome.storage.local.get(['apiBaseUrl', 'syncConsentBase']);
+      const { apiBaseUrl, syncConsentBase, analysisDays } = await chrome.storage.local.get(['apiBaseUrl', 'syncConsentBase', 'analysisDays']);
+      const eventRangeChanged = Number(analysisDays || DEFAULT_PREFERENCES.analysisDays) !== preferences.analysisDays;
       const changed = preferences.apiBaseUrl !== (apiBaseUrl || '');
       if (changed) Object.assign(preferences, disconnected);
       if (!syncConsentBase) preferences.autoSyncEnabled = false;
       await chrome.storage.local.set(preferences);
+      if (eventRangeChanged) selectedRange = recentRange(preferences.analysisDays);
       if (changed) await refreshServerAuthState();
       await initDataSync();
       showSettingsStatus('已自动保存');
@@ -2951,16 +2863,28 @@ function bindEvents() { document.getElementById('refreshBtnActions').addEventLis
 });
 // Timeline filters
 document.getElementById('timelineSearch')?.addEventListener('input', _debounceTimeline);
-document.getElementById('timelineCategory')?.addEventListener('change', _applyTimelineFilter);
-document.getElementById('timelineDateFrom')?.addEventListener('change', _applyTimelineFilter);
-document.getElementById('timelineDateTo')?.addEventListener('change', _applyTimelineFilter);
+document.getElementById('timelineCategory').addEventListener('change', renderTimeline);
+document.getElementById('timelineReset').addEventListener('click', () => {
+  document.getElementById('timelineSearch').value = '';
+  document.getElementById('timelineCategory').value = 'all';
+  renderTimeline();
+});
+document.getElementById('timelineSearch').addEventListener('keydown', e => {
+  if (e.key === 'Enter' && !e.isComposing) renderTimeline();
+});
+document.getElementById('timelinePrev').addEventListener('click', () => renderTimelinePage(_timelinePage - 1));
+document.getElementById('timelineNext').addEventListener('click', () => renderTimelinePage(_timelinePage + 1));
+document.getElementById('timelineList').addEventListener('click', e => {
+  const link = e.target.closest('.timeline-link');
+  if (link) showDomainDetail(link.dataset.domain);
+});
 // 时间线视图切换
 document.getElementById('timelineViewTabs')?.addEventListener('click', (e) => {
   const btn = e.target.closest('[data-timeline-view]');
   if (!btn) return;
   _timelineView = btn.dataset.timelineView;
   document.querySelectorAll('#timelineViewTabs .chart-tab').forEach(t => { const isActive = t.dataset.timelineView === _timelineView; t.classList.toggle('active', isActive); t.setAttribute('aria-selected', isActive ? 'true' : 'false'); });
-  _applyTimelineFilter();
+  renderTimelinePage(_timelinePage);
 });
 document.getElementById('syncBtn').addEventListener('click', syncNow); document.getElementById('aiBtn').addEventListener('click', runAIAnalysis); document.getElementById('createRuleBtn').addEventListener('click', () => openRuleEditor()); document.getElementById('refreshRulesBtn').addEventListener('click', loadRules); document.getElementById('resetApiBtn').addEventListener('click', resetApiBaseUrl); document.getElementById('testApiBtn').addEventListener('click', testApiConnection); document.getElementById('exportJsonBtn').addEventListener('click', exportJson); document.getElementById('exportCsvBtn').addEventListener('click', exportCsv); document.getElementById('exportCloudBtn').addEventListener('click', exportCloudData); document.getElementById('shareCardBtn').addEventListener('click', generateShareCard); document.getElementById('clearLocalBtn').addEventListener('click', clearLocalData); initImport(); document.getElementById('compareBtn').addEventListener('click', runComparison); document.getElementById('focusStartBtn').addEventListener('click', showFocusDurationPicker); document.getElementById('sidebarToggleBtn').addEventListener('click', toggleSidebar); document.getElementById('reportTypeFilter').addEventListener('change', () => loadReports()); document.getElementById('leaderboardJoinBtn').addEventListener('click', joinLeaderboard); document.getElementById('leaderboardRefreshBtn').addEventListener('click', loadLeaderboard); document.getElementById('leaderboardSort').addEventListener('change', loadLeaderboard);
 document.getElementById('themeToggleBtn').addEventListener('click', cycleTheme);
@@ -2970,8 +2894,10 @@ document.getElementById('domainList')?.addEventListener('click', (e) => {
   const el = e.target.closest('[data-detail-domain]');
   if (el) showDomainDetail(el.dataset.detailDomain);
 });
-document.getElementById('closeDomainDetail')?.addEventListener('click', () => { const m = document.getElementById('domainDetailModal'); m.style.display = 'none'; if (m._escHandler) { document.removeEventListener('keydown', m._escHandler); m._escHandler = null; } });
-document.getElementById('domainDetailModal')?.addEventListener('click', (e) => { if (e.target === e.currentTarget) { e.currentTarget.style.display = 'none'; if (e.currentTarget._escHandler) { document.removeEventListener('keydown', e.currentTarget._escHandler); e.currentTarget._escHandler = null; } } });
+document.getElementById('closeDomainDetail')?.addEventListener('click', closeDomainDetail);
+document.getElementById('domainDetailModal')?.addEventListener('click', e => {
+  if (e.target === e.currentTarget) closeDomainDetail();
+});
 document.getElementById('unbindServerBtn').addEventListener('click', disconnectServer);
 document.getElementById('apiBaseUrlInput').addEventListener('input', () => {
   document.getElementById('autoSyncEnabledInput').checked = false;
@@ -3020,7 +2946,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     bindDashboardChartSwitcher();
     applySidebarState();
     await loadTheme();
-    await switchSidebarTab(activeSidebarTab);
+    await switchSidebarTab(activeSidebarTab, { initial: true });
     await refreshDashboard();
   } catch (e) {
     if (DEBUG) console.error('仪表盘初始化失败:', e);
@@ -3034,7 +2960,12 @@ document.addEventListener('keydown', (e) => {
   if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT' || e.target.tagName === 'TEXTAREA') return;
   const tabMap = { '1': 'dashboard', '2': 'insights', '3': 'actions', '4': 'rules', '5': 'settings' };
   if (tabMap[e.key]) { e.preventDefault(); switchSidebarTab(tabMap[e.key]); }
-  else if (e.key === '/') { e.preventDefault(); document.getElementById('timelineSearch')?.focus(); }
+  else if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    e.preventDefault();
+    const focus = () => document.getElementById('timelineSearch')?.focus();
+    if (activeSidebarTab === 'dashboard') focus();
+    else switchSidebarTab('dashboard').then(focus);
+  }
   else if (e.key === 'Escape') { document.activeElement?.blur(); }
 });
 // Debounced resize handler to avoid excessive chart.resize() calls during window drag
