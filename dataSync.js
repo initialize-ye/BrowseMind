@@ -692,6 +692,47 @@ function partialFailure(message) {
   return Object.assign(new Error(message), { partial: true });
 }
 
+// 服务端沿用 snake_case；只映射图表需要的字段，不缓存云端返回的原始会话。
+export function normalizeAdvancedAnalysis(data) {
+  const curve = data.attention_curve ?? data.attentionCurve;
+  const holes = data.blackholes;
+  const hours = curve?.hourly_focus ?? curve?.hourlyFocus;
+  if (!Array.isArray(hours) || !holes) throw new Error('服务器高级分析格式异常');
+  return {
+    attentionCurve: {
+      focusScore: Number(curve.focus_score ?? curve.focusScore) || 0,
+      peakHours: curve.peak_hours ?? curve.peakHours ?? [],
+      lowHours: curve.low_hours ?? curve.lowHours ?? [],
+      recommendations: curve.recommendations ?? [],
+      hourlyFocus: hours.map(h => ({
+        hour: Number(h.hour), score: Number(h.score),
+        totalDuration: Number(h.total_duration ?? h.totalDuration) || 0,
+        focusDuration: Number(h.focus_duration ?? h.focusDuration) || 0,
+        entertainmentDuration: Number(h.entertainment_duration ?? h.entertainmentDuration) || 0
+      }))
+    },
+    blackholes: {
+      totalWastedTime: Number(holes.total_wasted_time ?? holes.totalWastedTime) || 0,
+      wastePercentage: Number(holes.waste_percentage ?? holes.wastePercentage) || 0,
+      topBlackholes: (holes.top_blackholes ?? holes.topBlackholes ?? []).map(h => ({
+        domain: h.domain, category: h.category, blackholeType: h.blackhole_type ?? h.blackholeType,
+        totalDuration: Number(h.total_duration ?? h.totalDuration) || 0,
+        visitCount: Number(h.visit_count ?? h.visitCount) || 0,
+        longSessionsCount: Number(h.long_sessions_count ?? h.longSessionsCount) || 0,
+        longestSession: Number(h.longest_session ?? h.longestSession) || 0
+      }))
+    }
+  };
+}
+
+export function goalStatus(goal) {
+  const limit = ['daily_entertainment', 'daily_social'].includes(goal.goal_type);
+  const pct = Number(goal.progress_percentage) || 0;
+  if (limit && pct >= 80) return { kind: 'warning', label: pct >= 100 ? '已达上限' : '接近上限' };
+  if (!limit && pct >= 100) return { kind: 'achieved', label: '已完成' };
+  return { kind: 'normal', label: limit ? '限额内' : '进行中' };
+}
+
 export class DataSync {
   constructor(apiBaseUrl = DEFAULT_API_BASE_URL, automatic = false) {
     this.automatic = automatic;

@@ -2,7 +2,7 @@
 
 一个智能的 Chrome 浏览行为分析插件，帮助你了解时间都花在哪里了。
 
-![Version](https://img.shields.io/badge/version-1.5.0-blue)
+![Version](https://img.shields.io/badge/version-1.5.1-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 ![Chrome](https://img.shields.io/badge/chrome-extension-orange)
 

@@ -338,6 +338,20 @@ class TestAnalysis:
 # ==================== 目标 API ====================
 
 class TestGoals:
+    @pytest.mark.parametrize("category,kind", [("social", "warning"), ("entertainment", "warning"), ("coding", "achieved")])
+    def test_live_progress(self, category, kind, client, auth_headers, test_user_id, sample_records):
+        day = sample_records[0]["date"]
+        path = f"/api/goals/{test_user_id}"
+        goal = {"goal_type": "daily_" + category, "category": category, "target_duration": 100, "date": day}
+        assert client.post(path, json=goal, headers=auth_headers).status_code == 200
+        batch = {"user_id": test_user_id, "records": [{**sample_records[0], "category": category}]}
+        assert client.post("/api/upload", json=batch, headers=auth_headers).status_code == 200
+        update = path + "/update-progress?date=" + day
+        data = client.post(update, headers=auth_headers).json()["data"]
+        assert data["goals"][0]["current_progress"] == 1800
+        assert data["notifications"][0]["type"] == kind
+        assert client.post(update, headers=auth_headers).json()["data"]["notifications"] == []
+
     def test_create_goal(self, client, auth_headers, test_user_id):
         resp = client.post(f"/api/goals/{test_user_id}", json={
             "goal_type": "daily_learning",

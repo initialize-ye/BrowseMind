@@ -2,7 +2,7 @@
 /* global Chart */
 
 import { analysisWindow, WebsiteClassifier, StatisticsAnalyzer, LocalAdvancedAnalyzer, HabitScorer, isTrackableTabUrl, withBrowsingDataLock } from './dataProcessor.js';
-import { DataSync, getPreferences, escapeHtml, validateBrowsingData, formatDuration, authFetch, formatDiagnosisText, renderDiagnosisHtml, describeSyncFailure } from './dataSync.js';
+import { DataSync, normalizeAdvancedAnalysis, goalStatus, getPreferences, escapeHtml, validateBrowsingData, formatDuration, authFetch, formatDiagnosisText, renderDiagnosisHtml, describeSyncFailure } from './dataSync.js';
 import { chartAnimation, todayString, toLocalDate, extractDomain, calculateDailyTrend, getChartPalette, invalidateChartPalette, getChartPaletteWithAlpha, applyAccentColor, getCategoryColors, CATEGORY_MAP, GOAL_TYPE_NAMES, renderBlackholesToContainer, showConfirm, setupModalFocusTrap, teardownModalFocusTrap, renderAIReport, destroyAIReportChart, setClassifier } from './shared.js';
 
 setClassifier(WebsiteClassifier);
@@ -1098,6 +1098,8 @@ async function syncToCloud() {
 
     syncBtn.textContent = '上传数据...';
     const result = await dataSync.syncLocalData();
+    _goalsCache = { data: null, time: 0 };
+    _analysisCache = { data: null, time: 0 };
     syncBtn.textContent = '同步完成';
     notifyPopup('info', result.message || '同步完成');
     await loadData();
@@ -1245,7 +1247,7 @@ async function loadAdvancedAnalysis(localVisits) {
       );
 
       if (response.ok) {
-        const analysis = await response.json();
+        const analysis = normalizeAdvancedAnalysis(await response.json());
         _analysisCache = { data: analysis, time: now };
         displayBlackholes(analysis.blackholes);
         displayAttentionCurve(analysis.attentionCurve);
@@ -1390,7 +1392,7 @@ function drawAttentionChart(hourlyFocus) {
 let _goalsCache = { data: null, time: 0 };
 const GOALS_CACHE_TTL = 30000; // 30 秒
 
-async function loadGoals() {
+async function loadGoals(force = false) {
   try {
     const { userId } = await chrome.storage.local.get('userId');
     if (!userId || !dataSync) {
@@ -1401,7 +1403,9 @@ async function loadGoals() {
 
     // 检查缓存
     const now = Date.now();
-    if (_goalsCache.data && now - _goalsCache.time < GOALS_CACHE_TTL) {
+    const today = todayString();
+    const key = JSON.stringify([dataSync.apiBaseUrl, userId, today]);
+    if (!force && _goalsCache.key === key && _goalsCache.data && now - _goalsCache.time < GOALS_CACHE_TTL) {
       displayGoals(_goalsCache.data);
       return;
     }
@@ -1409,16 +1413,22 @@ async function loadGoals() {
     const isConnected = await dataSync.checkConnection().catch(() => false);
     if (!isConnected) return;
 
-    const today = todayString();
-    const response = await authFetch(`${dataSync.apiBaseUrl}/api/goals/${userId}?date=${today}&is_active=1`);
-
-    if (!response.ok) {
-      console.error('获取目标失败');
-      return;
+    const endpoint = `${dataSync.apiBaseUrl}/api/goals/${userId}`;
+    const response = await authFetch(`${endpoint}/update-progress?date=${today}`, { method: 'POST' });
+    if (!response.ok) throw new Error('更新目标进度失败');
+    const { data } = await response.json();
+    let goals = data?.goals;
+    if (!Array.isArray(goals)) {
+      const list = await authFetch(`${endpoint}?date=${today}&is_active=1`);
+      if (!list.ok) throw new Error('读取目标失败');
+      goals = await list.json();
     }
-
-    const goals = await response.json();
-    _goalsCache = { data: goals, time: now };
+    if (data?.notifications?.length && (await getPreferences()).notificationsEnabled) {
+      for (const item of data.notifications) {
+        notifyPopup(item.type === 'achieved' ? 'success' : 'warning', item.message);
+      }
+    }
+    _goalsCache = { data: goals, time: now, key };
     displayGoals(goals);
   } catch (error) {
     console.error('加载目标失败:', error);
@@ -1436,19 +1446,10 @@ function displayGoals(goals) {
   }
 
   container.innerHTML = goals.map(goal => {
-    const percentage = goal.progress_percentage;
-    const isWarning = percentage >= 80;
-    const isAchieved = percentage >= 100;
-
-    let statusClass = 'normal';
-    let statusText = '进行中';
-    if (isAchieved) {
-      statusClass = 'achieved';
-      statusText = '已完成';
-    } else if (isWarning) {
-      statusClass = 'warning';
-      statusText = '即将超标';
-    }
+    const percentage = Number(goal.progress_percentage) || 0;
+    const { kind: statusClass, label: statusText } = goalStatus(goal);
+    const isWarning = statusClass === 'warning';
+    const isAchieved = statusClass === 'achieved';
 
     return `
       <div class="goal-item ${isAchieved ? 'achieved' : ''}">
@@ -1532,7 +1533,7 @@ async function createGoal() {
     }
 
     closeGoalModal();
-    await loadGoals();
+    await loadGoals(true);
     notifyPopup('success', '目标已创建');
   } catch (error) {
     console.error('保存目标失败:', error);
@@ -1561,7 +1562,7 @@ async function deleteGoal(goalId) {
       return;
     }
 
-    await loadGoals();
+    await loadGoals(true);
   } catch (error) {
     console.error('删除目标失败:', error);
     notifyPopup('warning', '删除失败，请重试');

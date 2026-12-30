@@ -156,3 +156,25 @@ test('批次间关闭自动同步立即阻止后续上传', async () => {
   assert.equal(s.calls.filter(c => c.url.endsWith('/upload')).length, 1);
   assert.equal(s.state.lastSyncTime, undefined);
 });
+
+test('云端分析映射时长、专注度与黑洞，不保留会话明细', () => {
+  const { normalizeAdvancedAnalysis } = sandbox();
+  const actual = normalizeAdvancedAnalysis({
+    attention_curve: { focus_score: 72, hourly_focus: [{ hour: 7, score: 100, total_duration: 60 }], peak_hours: [7] },
+    blackholes: { total_wasted_time: 90, top_blackholes: [{ domain: 'site.test', visit_count: 4,
+      total_duration: 90, blackhole_type: 'long_session', sessions: ['private'] }] }
+  });
+  assert.equal(actual.attentionCurve.hourlyFocus[0].totalDuration, 60);
+  assert.equal(actual.attentionCurve.focusScore, 72);
+  assert.equal(actual.blackholes.topBlackholes[0].visitCount, 4);
+  assert.equal(actual.blackholes.topBlackholes[0].sessions, undefined);
+});
+
+test('限额与正向目标分别判定', () => {
+  const { goalStatus } = sandbox();
+  const status = (goal_type, progress_percentage) => goalStatus({ goal_type, progress_percentage }).kind;
+  assert.equal(status('daily_social', 100), 'warning');
+  assert.equal(status('daily_entertainment', 80), 'warning');
+  assert.equal(status('daily_coding', 80), 'normal');
+  assert.equal(status('daily_learning', 100), 'achieved');
+});

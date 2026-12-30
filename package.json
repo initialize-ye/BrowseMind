@@ -1,6 +1,6 @@
 {
   "name": "browsemind",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "description": "一个智能的 Chrome 浏览行为分析插件，帮助你了解时间都花在哪里了。",
   "main": "background.js",
   "scripts": {

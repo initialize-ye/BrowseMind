@@ -2,7 +2,7 @@
 /* global Chart */
 
 import { WebsiteClassifier, StatisticsAnalyzer, LocalAdvancedAnalyzer, HabitScorer, sanitizeBrowsingRecords, mergeBrowsingRecords, withBrowsingDataLock } from './dataProcessor.js';
-import { DataSync, getPreferences, escapeHtml, validateBrowsingData, formatDuration, authFetch, safeBase, bindAccess, disconnected, DEFAULT_API_BASE_URL, DEFAULT_PREFERENCES, normalizeApiBaseUrl, formatDiagnosisText, renderDiagnosisHtml, describeSyncFailure } from './dataSync.js';
+import { DataSync, normalizeAdvancedAnalysis, getPreferences, escapeHtml, validateBrowsingData, formatDuration, authFetch, safeBase, bindAccess, disconnected, DEFAULT_API_BASE_URL, DEFAULT_PREFERENCES, normalizeApiBaseUrl, formatDiagnosisText, renderDiagnosisHtml, describeSyncFailure } from './dataSync.js';
 import { prefersReducedMotion, chartAnimation, todayString, toLocalDate, extractDomain, calculateDailyTrend, getChartPalette, invalidateChartPalette, getChartPaletteWithAlpha, applyAccentColor, getCategoryColors, CATEGORY_MAP, GOAL_TYPE_NAMES, getGridColor, showConfirm, setupModalFocusTrap, teardownModalFocusTrap, renderAIReport, destroyAIReportChart, renderBlackholesToContainer, setClassifier } from './shared.js';
 
 setClassifier(WebsiteClassifier);
@@ -1631,7 +1631,7 @@ async function loadAdvancedInsights() {
       await dataSync.initUserId();
       const response = await authFetch(`${dataSync.apiBaseUrl}/api/advanced-analysis/${dataSync.userId}?days=${preferences.analysisDays}&blackhole_threshold=${preferences.blackholeThresholdMinutes}`);
       if (response.ok) {
-        const analysis = await response.json();
+        const analysis = normalizeAdvancedAnalysis(await response.json());
         renderBlackholes(analysis.blackholes);
         renderAttentionCurve(analysis.attentionCurve);
         return;

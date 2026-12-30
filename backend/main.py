@@ -54,7 +54,7 @@ from schemas import (
 from ai_analyzer import AIAnalyzer
 from advanced_analyzer import AdvancedAnalyzer
 
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.5.1"
 
 # 创建 FastAPI 应用
 app = FastAPI(
@@ -1107,7 +1107,7 @@ async def update_goals_progress(
         return SuccessResponse(
             success=True,
             message="当日无激活目标",
-            data={"updated_count": 0}
+            data={"updated_count": 0, "goals": [], "notifications": []}
         )
 
     # 获取当日浏览记录
@@ -1136,17 +1136,17 @@ async def update_goals_progress(
         if not goal.notified:
             progress_percentage = (new_progress / goal.target_duration * 100) if goal.target_duration > 0 else 0
 
-            # 达成目标
+            limited = goal.goal_type in ('daily_entertainment', 'daily_social')
             if new_progress >= goal.target_duration and old_progress < goal.target_duration:
                 notifications.append({
                     'goal_id': goal.id,
-                    'type': 'achieved',
-                    'message': f'恭喜！你已完成今日 {goal.category} 目标'
+                    'type': 'warning' if limited else 'achieved',
+                    'message': (f'今日 {goal.category} 已达时长上限' if limited
+                                else f'恭喜！你已完成今日 {goal.category} 目标')
                 })
                 goal.notified = 1
 
-            # 超标警告（娱乐类）
-            elif goal.goal_type.startswith('daily_entertainment') and progress_percentage >= 80:
+            elif limited and progress_percentage >= 80:
                 if old_progress < goal.target_duration * 0.8:
                     notifications.append({
                         'goal_id': goal.id,
@@ -1163,6 +1163,7 @@ async def update_goals_progress(
         message=f"已更新 {updated_count} 个目标进度",
         data={
             "updated_count": updated_count,
+            "goals": [goal.to_dict() for goal in goals],
             "notifications": notifications
         }
     )
